@@ -6,9 +6,8 @@
  * parameters, JSON-Schema argument validation, and the structured
  * `output.render` the desktop UI consumes.
  *
- * Mounted from the bundle patch's preset compaction group ([2]). The host
- * plane ([1], headless) keeps the engine's legacy probe-based attach, which
- * works there because the engine and the tools service share the host scope.
+ * Mounted on the host plane ([1], headless) and in the preset compaction
+ * group ([2]). This unit is the sole registration owner on each plane.
  *
  * @module dsh-blackhole/tools-plugin
  */

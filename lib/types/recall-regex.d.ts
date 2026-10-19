@@ -2,7 +2,9 @@
 /** Extract natural-language terms for the BM25-like fallback. */
 export declare function recallQueryTerms(query: string): string[];
 /**
- * Parse wrapped or punctuation-bearing raw regexes. Unsafe/invalid patterns
- * return undefined and are handled as ordinary token queries by callers.
+ * Only explicitly delimited /pattern/flags queries are regexes. Model names,
+ * paths and ordinary prose contain punctuation too; guessing from a dot or
+ * backslash silently turns a multi-term search into a single regex pattern.
+ * Unsafe/invalid patterns fall back to ordinary token queries.
  */
 export declare function recallRegexFromQuery(query: string): RegExp | undefined;

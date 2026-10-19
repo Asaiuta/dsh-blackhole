@@ -159,15 +159,17 @@ export function recallQueryTerms(query: string): string[] {
 }
 
 /**
- * Parse wrapped or punctuation-bearing raw regexes. Unsafe/invalid patterns
- * return undefined and are handled as ordinary token queries by callers.
+ * Only explicitly delimited /pattern/flags queries are regexes. Model names,
+ * paths and ordinary prose contain punctuation too; guessing from a dot or
+ * backslash silently turns a multi-term search into a single regex pattern.
+ * Unsafe/invalid patterns fall back to ordinary token queries.
  */
 export function recallRegexFromQuery(query: string): RegExp | undefined {
   const wrapped = query.match(/^\/(.+)\/([a-z]*)$/i)
-  const pattern = wrapped?.[1] ?? query
-  if (wrapped === null && !/[|*+?{}()[\]\\^$.]/u.test(query)) return undefined
+  if (wrapped === null) return undefined
+  const pattern = wrapped[1]
   if (pattern.length > MAX_PATTERN_CHARS || hasUnsafeStructure(pattern)) return undefined
-  const rawFlags = wrapped?.[2].toLocaleLowerCase() ?? ''
+  const rawFlags = wrapped[2].toLocaleLowerCase()
   const flags = rawFlags.length === 0 ? 'i' : rawFlags.includes('i') ? rawFlags : `${rawFlags}i`
   try {
     return new RegExp(pattern, flags)

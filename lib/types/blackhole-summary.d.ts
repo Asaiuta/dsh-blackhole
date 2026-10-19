@@ -42,6 +42,11 @@ export interface BlackholeSummaryInput {
     readonly seqs?: readonly number[];
     readonly previousSummary?: string;
     readonly briefTranscript?: string;
+    readonly briefEntries?: readonly {
+        readonly seq: number;
+        readonly text: string;
+        readonly kind: string;
+    }[];
     readonly maxTokens?: number;
     readonly noisePatterns?: readonly RegExp[];
 }

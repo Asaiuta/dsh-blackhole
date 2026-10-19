@@ -1,10 +1,12 @@
 /**
- * /blackhole-mode command tests: argument parsing, controller flips, sticky
+ * /blackhole-mode command tests: argument parsing (fallback chain, remote gate,
+ * checkpoint format, both globally and per session), controller flips, sticky
  * override persistence (survives a fresh engine instance, reset restores the
  * config defaults, corrupt files are ignored), and the engine-level runtime
  * gates (remote off stops remote attempts and drops the persisted replacement
  * history on the next local checkpoint; a chain switch to `llm` routes the
- * fallback to the native summarizer).
+ * fallback to the native summarizer; `format ledger` short-circuits the whole
+ * backend chain and emits verbatim atoms).
  *
  * Run: node tests/mode-command.mjs
  */
@@ -40,7 +42,18 @@ assert.deepEqual(parseModeCommandInput(' remote off '), { action: 'remote', enab
 assert.equal(parseModeCommandInput('remote sideways').action, 'invalid')
 assert.equal(parseModeCommandInput('turbo').action, 'invalid')
 assert.equal(parseModeCommandInput('instant llm').action, 'invalid')
-console.log('OK: parseModeCommandInput (status / mode / remote / reset / invalid)')
+// `format` is a second axis: it changes the checkpoint body, not the backend.
+assert.deepEqual(parseModeCommandInput('format'), { action: 'format', session: false, reset: false })
+assert.deepEqual(parseModeCommandInput('format ledger'), { action: 'format', format: 'ledger', session: false, reset: false })
+assert.deepEqual(parseModeCommandInput('FORMAT Blackhole'), { action: 'format', format: 'blackhole', session: false, reset: false })
+assert.deepEqual(parseModeCommandInput('format ledger session'), { action: 'format', format: 'ledger', session: true, reset: false })
+assert.deepEqual(parseModeCommandInput('format default session'), { action: 'format', session: true, reset: true })
+assert.deepEqual(parseModeCommandInput('format default'), { action: 'format', session: false, reset: true })
+assert.equal(parseModeCommandInput('format gold').action, 'invalid')
+assert.match(parseModeCommandInput('format gold').message, /未知格式 "gold"/)
+assert.equal(parseModeCommandInput('format ledger weekly').action, 'invalid')
+assert.match(parseModeCommandInput('format ledger weekly').message, /未知参数/)
+console.log('OK: parseModeCommandInput (status / mode / remote / reset / format[±session] / invalid)')
 
 // ── 2. override persistence primitives ──────────────────────────────────
 const scratch = await mkdtemp(join(tmpdir(), 'dsh-blackhole-mode-file-'))
@@ -57,6 +70,17 @@ try {
   assert.equal(saved?.fallbackMode, 'llm')
   assert.equal(saved?.remoteEnabled, false)
   assert.equal(typeof saved?.savedAt, 'string')
+  // The format axis persists independently of the fallback chain, and unknown
+  // format values (from a newer/older build) are dropped per-entry instead of
+  // invalidating the whole override.
+  assert.equal(saveRuntimeModeOverride(scratch, {
+    format: 'ledger',
+    sessionFormats: { 'sess-a': 'ledger', 'sess-b': 'bogus', 'sess-c': 'blackhole' },
+  }), true)
+  const savedFormat = loadRuntimeModeOverride(scratch)
+  assert.equal(savedFormat?.format, 'ledger')
+  assert.deepEqual(savedFormat?.sessionFormats, { 'sess-a': 'ledger', 'sess-c': 'blackhole' })
+  assert.equal(savedFormat?.fallbackMode, undefined, 'format-only override has no mode delta')
   assert.equal(loadRuntimeModeOverride(undefined), undefined, 'no dir → undefined')
   assert.equal(saveRuntimeModeOverride(undefined, {}), false)
   assert.equal(clearRuntimeModeOverride(undefined), false)
@@ -72,13 +96,34 @@ const controller = {
   fallbackMode: 'instant',
   remoteEnabled: true,
   endpointLine: 'openai/gpt-5 → fake',
+  format: 'blackhole',
+  formatDefault: 'blackhole',
+  sessionFormats: new Map(),
   getFallbackMode() { return this.fallbackMode },
   getFallbackModeDefault() { return 'instant' },
   setFallbackMode(mode) { this.fallbackMode = mode },
   isRemoteEnabled() { return this.remoteEnabled },
   isRemoteEnabledDefault() { return true },
   setRemoteEnabled(enabled) { this.remoteEnabled = enabled },
-  resetRuntimeMode() { this.fallbackMode = 'instant'; this.remoteEnabled = true },
+  getFormat(sessionId) {
+    return (sessionId !== undefined ? this.sessionFormats.get(sessionId) : undefined) ?? this.format
+  },
+  getFormatDefault() { return this.formatDefault },
+  setFormat(format, sessionId) {
+    if (sessionId !== undefined) {
+      if (format === undefined) this.sessionFormats.delete(sessionId)
+      else this.sessionFormats.set(sessionId, format)
+      return
+    }
+    this.format = format ?? this.formatDefault
+  },
+  listSessionFormats() { return Object.fromEntries(this.sessionFormats) },
+  resetRuntimeMode() {
+    this.fallbackMode = 'instant'
+    this.remoteEnabled = true
+    this.format = this.formatDefault
+    this.sessionFormats.clear()
+  },
   describeEndpoints() { return this.endpointLine },
 }
 const registered = []
@@ -117,6 +162,43 @@ const reset = await command.handler({ rawInput: 'reset' })
 assert.equal(controller.fallbackMode, 'instant')
 assert.equal(controller.remoteEnabled, true)
 assert.match(reset.text, /回到配置默认/)
+
+// ── 3b. the format axis (global default + per-session override) ─────────
+const formatReport = await command.handler({ rawInput: 'format' })
+assert.equal(formatReport.kind, 'success')
+assert.match(formatReport.text, /检查点格式（全局）：blackhole/)
+const toLedger = await command.handler({ rawInput: 'format ledger' })
+assert.equal(controller.format, 'ledger')
+assert.match(toLedger.text, /全局检查点格式已切换为 ledger/)
+const globalStatus = await command.handler({ rawInput: '' })
+assert.match(globalStatus.text, /检查点格式：ledger — .*（运行时覆盖；配置默认：blackhole）/)
+assert.doesNotMatch(globalStatus.text, /会话级格式覆盖/)
+// A session switch needs a session; the command must refuse instead of
+// silently writing a global override.
+const noSession = await command.handler({ rawInput: 'format blackhole session' })
+assert.equal(noSession.kind, 'error')
+assert.match(noSession.text, /没有可用的 session id/)
+assert.equal(controller.format, 'ledger', 'a refused session switch leaves the global format alone')
+const sessionAgent = { session: { id: 'abcdef0123456789' } }
+const sessionSwitch = await command.handler({ rawInput: 'format blackhole session', agent: sessionAgent })
+assert.equal(sessionSwitch.kind, 'success')
+assert.equal(controller.getFormat('abcdef0123456789'), 'blackhole')
+assert.match(sessionSwitch.text, /本会话 abcdef01 的检查点格式已切换为 blackhole/)
+const sessionStatus = await command.handler({ rawInput: '', agent: sessionAgent })
+assert.match(sessionStatus.text, /^检查点格式：blackhole —/m)
+assert.match(sessionStatus.text, /会话级格式覆盖：abcdef01=blackhole/)
+// `format` alone reports the global value; there is deliberately no
+// "format session" form (a trailing `session` only qualifies a switch).
+const sessionReport = await command.handler({ rawInput: 'format session', agent: sessionAgent })
+assert.equal(sessionReport.kind, 'error')
+assert.match(sessionReport.text, /未知格式 "session"/)
+const sessionClear = await command.handler({ rawInput: 'format default session', agent: sessionAgent })
+assert.match(sessionClear.text, /已清除本会话 abcdef01 的格式覆盖；回到全局 ledger/)
+assert.deepEqual(controller.listSessionFormats(), {})
+const globalClear = await command.handler({ rawInput: 'format default' })
+assert.match(globalClear.text, /已清除全局格式覆盖；回到配置默认 blackhole/)
+assert.equal(controller.format, 'blackhole')
+console.log('OK: /blackhole-mode format axis (global / per-session / refuse-without-session / clear)')
 
 const invalid = await command.handler({ rawInput: 'turbo' })
 assert.equal(invalid.kind, 'error')
@@ -276,6 +358,127 @@ try {
   console.log('OK: runtime chain switch to llm (remote 500 → native LLM summarizer)')
   failing.close()
   await rm(llmDir, { recursive: true, force: true })
+
+  // 4f. `format ledger` is a format, not a backend: it short-circuits both the
+  //     remote gate and the fallback chain (zero network) and emits verbatim
+  //     atoms instead of prose.
+  const ledgerDir = await mkdtemp(join(tmpdir(), 'dsh-blackhole-mode-ledger-'))
+  const fmtCtx = stubCtx()
+  const fmtEngine = new RoutingCompactionEngine(fmtCtx.context, {
+    auto: false,
+    endpoints: [endpoint],
+    stateDir: ledgerDir,
+  })
+  BlackholeCommands.apply(fmtCtx.context)
+  const fmtCommand = fmtCtx.commands.find((definition) => definition.name === MODE_COMMAND_NAME)
+  const fmtDefault = await fmtCommand.handler({ rawInput: 'format' })
+  assert.match(fmtDefault.text, /检查点格式（全局）：blackhole/)
+  const switchedGlobal = await fmtCommand.handler({ rawInput: 'format ledger' })
+  assert.match(switchedGlobal.text, /全局检查点格式已切换为 ledger/)
+
+  const agentWithId = (id, provider, model) => ({
+    id,
+    options: {},
+    session: {
+      id,
+      events: [],
+      deriveEventMessage() { return null },
+      requestHeader() { return { config: { provider, model } } },
+    },
+  })
+  const filler = '这一段是无关的散文说明，只用来撑大被遮蔽的区域。'.repeat(150)
+  const ledgerMessages = [
+    {
+      id: 'l0', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: `开始重构压缩管线。${filler}` }],
+    },
+    {
+      id: 'l1', role: 'assistant', source: { kind: 'assistant' },
+      content: [
+        { type: 'tool-call', name: 'read', arguments: JSON.stringify({ path: 'D:\\AI\\云服务器\\src\\engine\\runner.ts' }) },
+        { type: 'tool-call', name: 'bash', arguments: JSON.stringify({ command: 'pnpm -w run build --filter dsh-blackhole' }) },
+        { type: 'tool-call', name: 'write', arguments: JSON.stringify({ path: 'D:\\AI\\云服务器\\src\\engine\\runner.ts' }) },
+      ],
+    },
+    {
+      id: 'l2', role: 'tool', source: { kind: 'tool' },
+      content: [{ type: 'text', text: 'Error: TS2345 Argument of type string is not assignable\nbuild finished in 1.2s' }],
+    },
+    {
+      id: 'l3', role: 'assistant', source: { kind: 'assistant' },
+      content: [
+        { type: 'tool-call', name: 'write', arguments: JSON.stringify({ path: 'D:\\AI\\云服务器\\src\\engine\\ledger.ts' }) },
+      ],
+    },
+  ]
+  const ledgerAgent = {
+    ...agentWithId('ledger-sess', 'openai', 'gpt-5'),
+    session: {
+      id: 'ledger-sess',
+      events: [
+        { seq: 10, message: { id: 'l0' } },
+        { seq: 20, message: { id: 'l1' } },
+        { seq: 30, message: { id: 'l2' } },
+        { seq: 40, message: { id: 'l3' } },
+      ],
+      deriveEventMessage(event) { return event.message ?? null },
+      requestHeader() { return { config: { provider: 'openai', model: 'gpt-5' } } },
+    },
+  }
+  const hitsBeforeLedger = remoteHits
+  const ledgerOut = await fmtEngine.summarize(
+    { system: 'sys', tools: [], messages: ledgerMessages },
+    ledgerAgent,
+  )
+  const ledgerText = ledgerOut.summary.map((block) => block.text ?? '').join('\n')
+  assert.equal(ledgerOut.provider, 'ledger')
+  assert.equal(ledgerOut.model, 'verbatim-atoms')
+  assert.equal(remoteHits, hitsBeforeLedger, 'the ledger never touches the network')
+  assert.equal(await fmtEngine.state.load('ledger-sess'), undefined, 'the ledger persists no remote history')
+  assert.match(ledgerText, /^## 关键事实（逐字，勿改写）$/m)
+  assert.match(ledgerText, /^P(#\d+)? D:\\AI\\云服务器\\src\\engine\\runner\.ts$/m)
+  assert.match(ledgerText, /^C(#\d+)? pnpm -w run build --filter dsh-blackhole$/m)
+  assert.match(ledgerText, /^F(#\d+)? Error: TS2345 /m)
+  assert.match(ledgerText, /^## 写入时间线（按 seq 升序，最后一条即最后一次）$/m)
+  assert.match(ledgerText, /^W 20 write .*runner\.ts$/m)
+  assert.match(ledgerText, /^W 40 write .*ledger\.ts$/m)
+  assert.doesNotMatch(ledgerText, /这一段是无关的散文说明/, 'the ledger carries no prose from the region')
+
+  // global back to blackhole; a per-session override wins for exactly one id
+  await fmtCommand.handler({ rawInput: 'format default' })
+  const perSession = await fmtCommand.handler({
+    rawInput: 'format ledger session', agent: { session: { id: 'sess-ledger1' } },
+  })
+  assert.match(perSession.text, /本会话 sess-led 的检查点格式已切换为 ledger/)
+  const viaSession = await fmtEngine.summarize(
+    { system: 'sys', tools: [], messages: ledgerMessages },
+    agentWithId('sess-ledger1', 'openai', 'gpt-5'),
+  )
+  assert.equal(viaSession.provider, 'ledger', 'the session override selects the ledger')
+  const viaOther = await summarize(fmtEngine, agentWithId('sess-other-9', 'openai', 'gpt-5'))
+  assert.equal(viaOther.provider, 'fake', 'other sessions keep the global blackhole → remote')
+  const clearedSession = await fmtCommand.handler({
+    rawInput: 'format default session', agent: { session: { id: 'sess-ledger1' } },
+  })
+  assert.match(clearedSession.text, /已清除本会话 sess-led 的格式覆盖；回到全局 blackhole/)
+  const persistedFormat = loadRuntimeModeOverride(ledgerDir)
+  assert.equal(persistedFormat?.format, 'blackhole', 'the format axis round-trips through the state file')
+  assert.equal(persistedFormat?.sessionFormats, undefined, 'cleared session overrides are not persisted')
+
+  // The user-facing promise is "survives a restart", so prove it: a fresh
+  // engine over the same state dir must come up in the overridden format.
+  await fmtCommand.handler({ rawInput: 'format ledger' })
+  const rebootCtx = stubCtx()
+  const rebooted = new RoutingCompactionEngine(rebootCtx.context, {
+    auto: false,
+    endpoints: [endpoint],
+    stateDir: ledgerDir,
+  })
+  assert.equal(rebooted.modeController.getFormat(), 'ledger', 'a restart re-applies the format override')
+  assert.equal(rebooted.modeController.getFormatDefault(), 'blackhole', 'the config default is untouched')
+  assert.deepEqual(rebooted.modeController.listSessionFormats(), {})
+  console.log('OK: format ledger (zero network, verbatim atoms, per-session override, survives restart)')
+  await rm(ledgerDir, { recursive: true, force: true })
 } finally {
   server.close()
   await rm(dir, { recursive: true, force: true })

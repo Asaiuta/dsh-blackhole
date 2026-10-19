@@ -19,5 +19,6 @@
       "@deepseek-ai/cosmokit": ["node_modules/@deepseek-ai/cosmokit/lib/index.d.ts"]
     }
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/client"]
 }

@@ -5,7 +5,9 @@
  * package and can be used by both compaction and recall tests.
  */
 
-import { estimateEntryTokens, truncateTokens } from './instant.ts'
+import {
+  SUMMARY_SECTION_TITLES, mergeSummaryAst, parseSummaryAst, renderSummaryAst, summaryHistoryFromEntries,
+} from './checkpoint-ast.ts'
 
 export interface BlackholeBlock {
   readonly type?: string
@@ -54,6 +56,7 @@ export interface BlackholeSummaryInput {
   readonly seqs?: readonly number[]
   readonly previousSummary?: string
   readonly briefTranscript?: string
+  readonly briefEntries?: readonly { readonly seq: number; readonly text: string; readonly kind: string }[]
   readonly maxTokens?: number
   readonly noisePatterns?: readonly RegExp[]
 }
@@ -62,16 +65,6 @@ export const BLACKHOLE_RECALL_NOTE =
   'The conversation before this point has been compacted into the summary above. ' +
   'Details not captured here — exact code, error messages, file paths — are only recoverable via `recall`. ' +
   'Use `recall` to search the session history. Do not redo work already completed.'
-
-const SECTION_NAMES = [
-  'Session Goal',
-  'Files And Changes',
-  'Commits',
-  'Outstanding Context',
-  'User Preferences',
-] as const
-
-const SUMMARY_SEPARATOR = '\n\n---\n\n'
 
 const DEFAULT_NOISE_TOOLS = new Set([
   'TodoWrite', 'TodoRead', 'ToolSearch', 'WebSearch', 'AskUser',
@@ -381,31 +374,6 @@ const renderBrief = (blocks: readonly NormalizedBlackholeBlock[]): string => {
 const section = (title: string, items: readonly string[]): string =>
   items.length === 0 ? '' : `[${title}]\n${items.join('\n')}`
 
-const sectionOf = (text: string, title: string): string => {
-  const marker = `[${title}]`
-  const start = text.indexOf(marker)
-  if (start < 0) return ''
-  const after = text.slice(start)
-  const next = SECTION_NAMES
-    .filter((candidate) => candidate !== title)
-    .map((candidate) => after.indexOf(`\n[${candidate}]`))
-    .filter((index) => index >= 0)
-  const separator = after.indexOf('\n\n---\n\n')
-  const end = [...next, separator >= 0 ? separator : Number.MAX_SAFE_INTEGER].sort((a, b) => a - b)[0]
-  return after.slice(0, end).trim()
-}
-
-const briefOf = (text: string): string => {
-  const separator = text.indexOf(SUMMARY_SEPARATOR)
-  return separator >= 0
-    ? text.slice(separator + SUMMARY_SEPARATOR.length).split(/\n\nThe conversation before this point has been compacted/)[0].trim()
-    // A transcript-only fresh pass has no structured section separator. Do
-    // not silently discard it when merging with an older checkpoint. A
-    // section-only summary, on the other hand, is structural data already
-    // handled by `sectionOf()`.
-    : SECTION_NAMES.some((title) => text.includes(`[${title}]`)) ? '' : text.trim()
-}
-
 const stripPreviousNoise = (text: string): string => text
   .split(/\n\n+/)
   .filter((paragraph) => !paragraph.includes('The conversation before this point has been compacted'))
@@ -413,30 +381,10 @@ const stripPreviousNoise = (text: string): string => text
   .join('\n\n')
   .trim()
 
-const mergePrevious = (previous: string, fresh: string): string => {
-  if (!previous) return fresh
-  if (!fresh) return previous
-  const headers = SECTION_NAMES.map((title) => {
-    const oldSection = sectionOf(previous, title)
-    const newSection = sectionOf(fresh, title)
-    if (title === 'Outstanding Context') return newSection
-    const oldLines = oldSection.split('\n').slice(1).filter(Boolean)
-    const newLines = newSection.split('\n').slice(1).filter(Boolean)
-    const merged = [...new Set([...oldLines, ...newLines])]
-    const cap = title === 'Session Goal' || title === 'Commits' ? 8 : 15
-    return merged.length > 0 ? `[${title}]\n${merged.slice(title === 'Session Goal' ? 0 : -cap).join('\n')}` : ''
-  }).filter(Boolean)
-  const previousBrief = briefOf(previous)
-  const freshBrief = briefOf(fresh)
-  const briefLines = [...previousBrief.split('\n'), ...freshBrief.split('\n')].filter(Boolean).slice(-120)
-  if (briefLines.length > 0) headers.push(briefLines.join('\n'))
-  return headers.join('\n\n---\n\n')
-}
-
 /** Compile a blackhole-style structured summary with a durable recall footer. */
 export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
   const normalized = filterBlackholeNoise(normalizeBlackholeMessages(input.messages, input.seqs), input.noisePatterns)
-  const freshBrief = input.briefTranscript?.trim() || renderBrief(normalized)
+  const freshBrief = input.briefEntries !== undefined ? '' : input.briefTranscript?.trim() || renderBrief(normalized)
   const fresh = [
     section('Session Goal', extractGoals(normalized)),
     section('Files And Changes', extractFiles(normalized)),
@@ -445,22 +393,22 @@ export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
     section('User Preferences', extractPreferences(normalized)),
     freshBrief,
   ].filter(Boolean).join('\n\n---\n\n')
-  const previous = input.previousSummary ? stripPreviousNoise(input.previousSummary) : ''
-  let merged = mergePrevious(previous, fresh)
-  if (!merged) return ''
-
-  const maxTokens = Math.max(64, input.maxTokens ?? 8192)
-  const footer = `\n\n${BLACKHOLE_RECALL_NOTE}`
-  if (estimateEntryTokens(merged + footer) > maxTokens) {
-    const structured = merged.includes('\n\n---\n\n')
-      ? merged.slice(0, merged.indexOf('\n\n---\n\n'))
-      : ''
-    const budget = Math.max(16, maxTokens - estimateEntryTokens(structured + footer))
-    const brief = briefOf(merged) || merged
-    const clipped = truncateTokens(brief, budget, 'summary').text
-    merged = structured ? `${structured}\n\n---\n\n${clipped}` : clipped
-  }
-  return `${merged}${footer}`
+  const previous = input.previousSummary ? parseSummaryAst(stripPreviousNoise(input.previousSummary)) : parseSummaryAst('')
+  const parsedFresh = parseSummaryAst(fresh)
+  const freshAst = input.briefEntries === undefined
+    ? parsedFresh
+    : {
+      ...parsedFresh,
+      history: [...parsedFresh.history, ...summaryHistoryFromEntries(input.briefEntries)],
+    }
+  // `briefEntries` carries the whole fresh region as history, so the prose is
+  // legitimately empty in that mode: the emptiness check has to look at the AST,
+  // not at the prose, or every instant compile returns nothing.
+  const emptyFresh = freshAst.history.length === 0
+    && SUMMARY_SECTION_TITLES.every((title) => freshAst.sections[title].length === 0)
+  if (!input.previousSummary && emptyFresh) return ''
+  const merged = mergeSummaryAst(previous, freshAst)
+  return renderSummaryAst(merged, Math.max(64, input.maxTokens ?? 8192), BLACKHOLE_RECALL_NOTE)
 }
 
 /** Pull the latest previous compact checkpoint text from a DSH message list. */

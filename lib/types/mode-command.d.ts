@@ -17,7 +17,7 @@
  *
  * @module dsh-blackhole/mode-command
  */
-import type { CompactionFallbackMode } from './config.ts';
+import type { CheckpointFormat, CompactionFallbackMode } from './config.ts';
 /** Runtime mutability seam over the routing engine's switchable state. */
 export interface BlackholeModeController {
     /** Current fallback chain mode. */
@@ -30,6 +30,22 @@ export interface BlackholeModeController {
     /** Remote gate resolved from the plugin config (no override). */
     isRemoteEnabledDefault(): boolean;
     setRemoteEnabled(enabled: boolean): void;
+    /** Checkpoint body format currently in effect for `sessionId` (or globally). */
+    getFormat(sessionId?: string): CheckpointFormat;
+    /** Checkpoint format resolved from the plugin config (no override). */
+    getFormatDefault(): CheckpointFormat;
+    /**
+     * Switch the checkpoint body format. With `sessionId`, only that session is
+     * overridden; without it, the global default. `undefined` format clears the
+     * override (global reset or a single session's override).
+     */
+    setFormat(format: CheckpointFormat | undefined, sessionId?: string): void;
+    /**
+     * Sessions that currently carry an explicit format override. A map, not a
+     * formatted string: the command renders it for humans and the settings page
+     * renders it as rows, from the same source.
+     */
+    listSessionFormats(): Record<string, CheckpointFormat>;
     /** Drop the persisted override and restore the config defaults. */
     resetRuntimeMode(): void;
     /** One-line summary of the configured remote endpoints. */
@@ -44,6 +60,15 @@ export type ModeCommandResult = {
 };
 export interface ModeCommandInvocation {
     readonly rawInput: string;
+    /**
+     * Present when the host dispatches the command from an agent turn. Used to
+     * resolve the session id for a per-session format override.
+     */
+    readonly agent?: {
+        readonly session?: {
+            readonly id?: string;
+        };
+    };
 }
 export interface ModeCommandDefinition {
     readonly name: string;
@@ -67,6 +92,14 @@ export type ModeCommandAction = {
     readonly action: 'remote';
     readonly enabled?: boolean;
 } | {
+    readonly action: 'format';
+    /** Omitted = report only. `undefined` with `session` = clear that session's override. */
+    readonly format?: CheckpointFormat;
+    /** Apply the switch to the current session only. */
+    readonly session: boolean;
+    /** Explicit "back to default" request. */
+    readonly reset: boolean;
+} | {
     readonly action: 'reset';
 } | {
     readonly action: 'invalid';
@@ -78,6 +111,10 @@ export declare function parseModeCommandInput(rawInput: string): ModeCommandActi
 export interface RuntimeModeOverride {
     fallbackMode?: CompactionFallbackMode;
     remoteEnabled?: boolean;
+    /** Global checkpoint format override. */
+    format?: CheckpointFormat;
+    /** Per-session format overrides, keyed by session id. */
+    sessionFormats?: Record<string, CheckpointFormat>;
     savedAt?: string;
 }
 /** File name of the persisted override inside the plugin state dir. */

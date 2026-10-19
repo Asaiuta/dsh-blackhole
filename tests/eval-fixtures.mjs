@@ -288,6 +288,18 @@ function renderedCallBase(callRow) {
   return clean.length > 0 && clean.length <= 100 ? clean : null
 }
 
+/** Any pi transcript → the same node shape the synthetic fixtures use. */
+export function sessionFromFile(file) {
+  const messages = loadPiMessages(file)
+  if (messages.length < 10) return null
+  const dsh = toDshMessages(messages)
+  return {
+    sourceFile: file,
+    messages,
+    nodes: dsh.map((message, index) => ({ seq: index + 1, message })),
+  }
+}
+
 export function buildRealSession() {
   let file
   try {

@@ -150,8 +150,8 @@ console.log('OK: ordinary and #N views redact full Write bodies while file searc
 const wrappedRegex = recallSession(session, { query: '/secretneedle/', mode: 'file' })
 assert.deepEqual(wrappedRegex.entries.map((entry) => entry.seq), [3])
 assert.match(wrappedRegex.text, /SecretNeedle/)
-const rawRegex = recallSession(session, { query: 'SecretNeedle|does-not-exist', mode: 'file' })
-assert.deepEqual(rawRegex.entries.map((entry) => entry.seq), [3])
+const alternationRegex = recallSession(session, { query: '/SecretNeedle|does-not-exist/', mode: 'file' })
+assert.deepEqual(alternationRegex.entries.map((entry) => entry.seq), [3])
 const globalRegex = recallSession(session, { query: '/parser/g', offset: 1, limit: 1 })
 assert.equal(globalRegex.entries.length, 1)
 assert.equal(globalRegex.page, 2)
@@ -173,7 +173,7 @@ recallSession(makeTextSession([{
   message: { role: 'assistant', content: [{ type: 'text', text: `${'a'.repeat(800)}!` }] },
 }]), { query: boundedBacktrackingPattern })
 assert.ok(performance.now() - boundedBacktrackingStart < 500)
-console.log('OK: wrapped/raw regex is case-insensitive by default and resets global lastIndex')
+console.log('OK: explicit regex is case-insensitive by default and resets global lastIndex')
 
 const editSearch = recallSession(session, { query: 'brandNewFunction', mode: 'file' })
 assert.deepEqual(editSearch.entries.map((entry) => entry.seq), [4])

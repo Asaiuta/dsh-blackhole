@@ -108,6 +108,12 @@ export declare function parseToolArguments(arguments_: string | undefined): Reco
  * string-valued argument, else nothing. The path fallback mirrors
  * pi-blackhole's `extractPath` so capitalized `Read`/`Edit`/`Write` calls
  * keep their target path even when no explicit mapping exists.
+ *
+ * A blank string counts as absent and the search continues. `path: ""` means
+ * "the working directory", so returning it would both render an empty argument
+ * and hide a later field that does say something (`fffind` sends
+ * `{path: "", pattern: "README api public interface"}` — the pattern is what
+ * the call is about).
  */
 export declare function pickToolKeyArg(name: string, parsed: Record<string, unknown> | null, keyFields: Readonly<Record<string, string>>): string | undefined;
 /** Leading self-talk fillers stripped from assistant text (up to 2 passes). */
@@ -152,6 +158,13 @@ export interface RawBlock {
 /** Minimal structural view of a message source. */
 export interface RawSource {
     kind?: string;
+    /**
+     * Producer-declared context form (`snapshot` / `catalog` / `notice` / …),
+     * orthogonal to `kind`. Real sessions carry it on the re-injected runtime
+     * snapshot (`kind: 'runtime-context'`, `form: 'snapshot'`); the ledger uses
+     * it to keep injected context out of the quoted-instructions section.
+     */
+    form?: string;
     plugin?: string;
     callId?: string;
 }
@@ -168,7 +181,7 @@ export interface CompilerNode {
     seq: number;
     message: RawMessage;
 }
-export type InstantEntryKind = 'text' | 'reasoning' | 'tool' | 'tool-error' | 'media' | 'note' | 'checkpoint';
+export type InstantEntryKind = 'text' | 'reasoning' | 'tool' | 'tool-error' | 'media' | 'note' | 'checkpoint' | 'pointer';
 /** One compiled entry of the checkpoint view. */
 export interface InstantEntry {
     /** Durable seq the entry derives from. */

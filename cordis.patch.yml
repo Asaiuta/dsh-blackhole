@@ -38,6 +38,8 @@
 - insert:
     - id: dsh-blackhole
       name: dsh-blackhole
+    - id: blackhole-tools
+      name: 'dsh-blackhole/tools'
 
 # 说明：原来这里还有一条 `- id: command-compact / disabled: false`，
 # 已被删除。原因：dsh-base 默认就启用 command-compact（见 dsh-base/cordis.patch.yml
@@ -138,6 +140,17 @@
           # ['tools'] 门控）——组内探测同样看不到 host plane 的 tools 服务。
           - id: blackhole-tools
             name: 'dsh-blackhole/tools'
+          # 设置页的宿主侧桥（inject ['webServer', 'compaction']）：把
+          # /blackhole-mode/{state,format,chain,remote} 挂到宿主的 webServer 上，
+          # 浏览器半侧（lib/client.js）用 fetch 调它——和 dsh-market 的
+          # fetch(api('/dsh-market/…')) 是同一个通道。
+          #
+          # 只挂 [2]（preset 组内），不挂 [1]：host plane 那份引擎没有 UI 消费者，
+          # 两边都挂会让同一批路由注册两次、并且让两个 modeController 各写一份
+          # runtime-mode.json。headless/sdk profile 没有 webServer，这个单元
+          # 本来也不会 apply（inject 不满足 ⇒ cordis 直接不启动它）。
+          - id: blackhole-http
+            name: 'dsh-blackhole/http'
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
           - id: tool-result-pruner

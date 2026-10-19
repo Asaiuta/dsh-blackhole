@@ -31,10 +31,11 @@ import { Context } from '@deepseek-ai/cordis';
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
 import type { LlmCallConfig, Message } from '@deepseek-ai/dsh-llm';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { HybridCompactionConfig, ResolvedResponsesEndpoint } from './config.ts';
+import type { CheckpointFormat, HybridCompactionConfig, ResolvedResponsesEndpoint } from './config.ts';
 import { RemoteCompactionStateStore } from './remote-state.ts';
 import type { SummarizationInput, SummaryResult } from './engine-shared.ts';
 import type { InstantStats } from './instant.ts';
+import type { ModePreview } from './preview.ts';
 import type { SessionEventSource } from './session-access.ts';
 import type { BlackholeModeController } from './mode-command.ts';
 /** Compiled-region stats without the framing overhead of the type. */
@@ -74,6 +75,20 @@ export declare class RoutingCompactionEngine extends BasicCompactionEngine {
     private fallbackMode;
     /** Config-resolved fallback chain (what `/blackhole-mode reset` restores). */
     private readonly configFallbackMode;
+    /**
+     * Checkpoint body format: `blackhole` (VCC entries + `(seq N)` pointers),
+     * `ledger` (verbatim P/F/C/W atoms) or `index` (one `#seq` row per tool
+     * result + verbatim diagnostics). Orthogonal to the fallback chain.
+     */
+    private format;
+    /** Config-resolved format (what `/blackhole-mode reset` restores). */
+    private readonly configFormat;
+    /** Budgets for the ledger format. */
+    private readonly ledgerOptions;
+    /** Budgets for the index format. */
+    private readonly indexOptions;
+    /** Per-session format override, keyed by session id; empty = follow `format`. */
+    private readonly sessionFormats;
     /** Remote Responses gate; `/blackhole-mode remote off` closes it, persistently. */
     private remoteEnabled;
     /** Directory the sticky `/blackhole-mode` override file lives in, if resolvable. */
@@ -108,11 +123,44 @@ export declare class RoutingCompactionEngine extends BasicCompactionEngine {
         signal?: AbortSignal;
     }): Promise<SummaryResult | undefined>;
     private responsesUrl;
+    /** Checkpoint format in effect for this agent (session override wins). */
+    protected resolveFormat(agent: Agent): CheckpointFormat;
+    /**
+     * Render both compression modes over the built-in sample region.
+     *
+     * The settings page shows this instead of describing the difference: the
+     * demo runs the same two renderers a real compaction runs, with the live
+     * compiler/ledger options, so it cannot advertise a format the engine no
+     * longer emits. Read-only: no session, no storage, no network.
+     */
+    renderPreview(): ModePreview;
+    /**
+     * The verbatim-ledger branch: deterministic, zero LLM calls, and — unlike
+     * the compiled branch — it carries paths and failure lines byte-for-byte.
+     *
+     * The trade-off is deliberate and measured: a ledger keeps 95.8% of paths and
+     * 100% of hard failure lines at a 60x ratio, but it contains no prose at all,
+     * so "why was X rejected" can only be answered through recall.
+     */
+    protected ledgerSummarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): SummaryResult;
+    /**
+     * The `format: index` branch: one `#seq` row per tool result, plus the
+     * hard-failure lines and the user's instructions verbatim.
+     *
+     * It exists because the other two formats each lose exactly what the other
+     * keeps. Measured on a real 285-node session: the ledger retains 14/14 deep
+     * diagnostics but leaves 137/152 results without any address, while the
+     * compiled branch points at all 152 but keeps 1/14 of those diagnostics. An
+     * index row costs ~13 tokens, so carrying both came to 2,667 tokens against
+     * the ledger's 6,525 and the compiled branch's 13,639.
+     */
+    protected indexSummarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): SummaryResult;
     /**
      * The local deterministic branch: compile the shadowed region with the
      * VCC-style compiler at zero LLM cost.
      */
     protected instantSummarize(input: SummarizationInput, agent: Agent): SummaryResult;
+    private localCheckpointCap;
     /** The native one-shot LLM branch (basic's summarizeWithLlm contract). */
     protected llmSummarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult>;
 }

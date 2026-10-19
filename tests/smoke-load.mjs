@@ -5,8 +5,9 @@
  *
  * Run: node tests/smoke-load.mjs
  */
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
@@ -19,9 +20,17 @@ import SessionProjection from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import Engine from '../lib/index.js'
 import * as BlackholeCommands from '../lib/commands-plugin.js'
+import * as BlackholeHttp from '../lib/http-plugin.js'
+import * as BlackholeTools from '../lib/tools-plugin.js'
+import { assertObjectJsonSchema, assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
 
 const root = await mkdtemp(join(tmpdir(), 'dsh-blackhole-'))
 const configPath = join(root, 'cordis.yml')
+// `stateDir` is pinned to the scratch tree on purpose: this test drives the
+// runtime-mode routes, and those PERSIST into the state dir. Left at its
+// default (~/.dsh/plugins/dsh-blackhole/state) the test would write a real
+// runtime-mode.json into the user's home on every run.
+const stateDir = join(root, 'state').split('\\').join('/')
 await writeFile(configPath, `[
   { id: llm, name: '@deepseek-ai/dsh-llm' },
   { id: session, name: '@deepseek-ai/dsh-session' },
@@ -29,6 +38,7 @@ await writeFile(configPath, `[
   { id: token-meter, name: '@deepseek-ai/dsh-token-meter' },
   { id: timer, name: '@deepseek-ai/cordis-plugin-timer' },
   { id: dsh-blackhole, name: dsh-blackhole, config: {
+    stateDir: '${stateDir}',
     endpoints: [
       { provider: 'openai', baseUrl: 'https://api.openai.com/v1', apiKeyEnv: 'OPENAI_API_KEY' },
       { provider: '*', model: '*', baseUrl: 'https://gateway.example.com/v1', apiKeyEnv: 'MY_GW_KEY' }
@@ -37,7 +47,9 @@ await writeFile(configPath, `[
     fallbackToLlm: true,
     auto: true
   } },
-  { id: blackhole-commands, name: 'dsh-blackhole/commands' }
+  { id: blackhole-commands, name: 'dsh-blackhole/commands' },
+  { id: blackhole-tools, name: 'dsh-blackhole/tools' },
+  { id: blackhole-http, name: 'dsh-blackhole/http' }
 ]\n`)
 
 const context = new Context()
@@ -56,6 +68,8 @@ const modules = new Map([
   ['@deepseek-ai/dsh-token-meter', TokenMeter],
   ['dsh-blackhole', Engine],
   ['dsh-blackhole/commands', BlackholeCommands],
+  ['dsh-blackhole/http', BlackholeHttp],
+  ['dsh-blackhole/tools', BlackholeTools],
 ])
 // The commands registry must exist BEFORE the loader starts: the
 // blackhole-commands plugin declares `inject = ['commands', 'compaction']`,
@@ -75,6 +89,20 @@ const removeCommands = context.provide('commands', {
     }
   },
 })
+
+// The settings-page bridge declares `inject = ['webServer', 'compaction']`, so
+// the router must exist BEFORE the loader starts too — exactly the deferral the
+// commands registry above relies on. A plain object suffices: `apply` only
+// calls `register`.
+const modeRoutes = []
+const modeRoutesRemoved = []
+context.provide('webServer', {
+  register(route) {
+    modeRoutes.push(route)
+    return () => { modeRoutesRemoved.push(route.path) }
+  },
+})
+
 context.loader.internal = {
   version: 'v2',
   async import(specifier) {
@@ -82,6 +110,7 @@ context.loader.internal = {
     return modules.get(specifier)
   },
 }
+
 await context.loader.create({
   name: 'cordis:include',
   config: { path: pathToFileURL(configPath).href },
@@ -103,21 +132,105 @@ console.log(`    stateDir: ${engine.state?.dir ?? '(disabled)'}`)
 assert.equal(typeof context.get('responsesCompactionReplay')?.replayHistory, 'function')
 console.log('OK: adapter-facing Responses replay service is provided')
 
+// ── the settings-page bridge, mounted the same way the preset mounts it ──
+// Five exact routes, registered against the live service, and each one reads
+// the LIVE engine — not a copy taken at apply time.
+assert.equal(modeRoutes.length, 5, `expected 5 mode routes, got ${modeRoutes.length}`)
+assert.deepEqual(
+  modeRoutes.map((route) => route.path).sort(),
+  ['/blackhole-mode/chain', '/blackhole-mode/format', '/blackhole-mode/preview', '/blackhole-mode/remote', '/blackhole-mode/state'],
+)
+assert.equal(modeRoutes.every((route) => route.kind === 'exact'), true)
+
+const callRoute = async (path, method, body) => {
+  const response = {
+    statusCode: 0,
+    payload: '',
+    writeHead(code) { this.statusCode = code },
+    end(payload) { this.payload = payload ?? '' },
+  }
+  const request = {
+    method,
+    async *[Symbol.asyncIterator]() {
+      if (body !== undefined) yield Buffer.from(JSON.stringify(body))
+    },
+  }
+  await modeRoutes.find((route) => route.path === path).handler(request, response)
+  return { status: response.statusCode, body: JSON.parse(response.payload) }
+}
+
+const readState = await callRoute('/blackhole-mode/state', 'GET')
+assert.equal(readState.status, 200)
+assert.equal(readState.body.ok, true)
+assert.equal(readState.body.state.format, 'blackhole', 'the mounted route reads the default format')
+assert.equal(readState.body.state.formatDefault, 'blackhole')
+assert.equal(readState.body.state.remoteEnabled, true)
+// The demo route must be served by the LIVE engine's renderers, so its payload
+// has to look like engine output (compiled `(seq N)` pointers on one side,
+// verbatim P/F/C atoms on the other) rather than a fixture.
+const demo = await callRoute('/blackhole-mode/preview', 'GET')
+assert.equal(demo.status, 200)
+assert.equal(demo.body.ok, true)
+assert.ok(demo.body.preview.source.tokens > 0, 'the demo measures its own source')
+assert.ok(demo.body.preview.source.messages > 1)
+assert.match(demo.body.preview.sides.blackhole.text, /\(seq \d+\)/, 'compiled side keeps read-back pointers')
+assert.match(demo.body.preview.sides.ledger.text, /^F(#\d+)? /m, 'ledger side keeps verbatim failure lines')
+assert.ok(demo.body.preview.sides.index.text.length > 0, 'index preview comes from the live compiler')
+assert.ok(demo.body.preview.sides.ledger.tokens < demo.body.preview.sides.blackhole.tokens)
+assert.ok(demo.body.preview.sides.blackhole.tokens < demo.body.preview.source.tokens, 'the demo compresses, not expands')
+assert.equal(demo.body.preview.sides.blackhole.totalLines, demo.body.preview.sides.blackhole.text.split('\n').filter((line) => line.trim().length > 0).length)
+// `chain` still goes through the engine's modeController, which is the same
+// object `/blackhole-mode` drives.
+const switched = await callRoute('/blackhole-mode/format', 'POST', { format: 'ledger' })
+assert.equal(switched.status, 200)
+assert.equal(switched.body.state.format, 'ledger')
+assert.equal(engine.modeController.getFormat(), 'ledger', 'the route and the controller agree')
+const toIndex = await callRoute('/blackhole-mode/format', 'POST', { format: 'index' })
+assert.equal(toIndex.body.state.format, 'index')
+assert.equal(engine.modeController.getFormat(), 'index')
+assert.equal(JSON.parse(await readFile(join(root, 'state', 'runtime-mode.json'), 'utf8')).format, 'index')
+const sessionIndex = await callRoute('/blackhole-mode/format', 'POST', { format: 'index', session: 'scratch-session' })
+assert.equal(sessionIndex.body.state.sessionFormats['scratch-session'], 'index')
+await callRoute('/blackhole-mode/format', 'POST', { format: null, session: 'scratch-session' })
+await callRoute('/blackhole-mode/format', 'POST', { format: null })
+assert.equal(engine.modeController.getFormat(), 'blackhole', 'the route can clear the override')
+// The runtime switch persists — into the SCRATCH state dir, never $HOME. This
+// assertion is the reason `stateDir` above is pinned: an unpinned run writes a
+// real runtime-mode.json into the user's home that then overrides the config
+// defaults on the next host start.
+const persistedOverride = JSON.parse(await readFile(join(root, 'state', 'runtime-mode.json'), 'utf8'))
+assert.equal(persistedOverride.format, 'blackhole', 'the switch persisted into the scratch state dir')
+assert.equal(
+	existsSync(join(homedir(), '.dsh', 'plugins', 'dsh-blackhole', 'state', 'runtime-mode.json')),
+	false,
+	'the test must not write into the real state dir',
+)
+console.log('OK: blackhole-http mounted against the live webServer and the live controller')
+
 // The optional dsh-tools service may be loaded after the compaction engine.
-// Verify the engine's service observer registers recall then releases it when
-// the late provider disappears, without making dsh-tools a hard dependency.
+// The tools unit waits for a late provider; the engine must not register a
+// second definition when both are mounted in the same scope.
 let recallRegistered = 0
 let recallUnregistered = 0
+let hostRecall
 const removeTools = context.provide('tools', {
   register(definition) {
+    // The real registry rejects raw author DSL. This reproduces the canary
+    // failure instead of accepting any object with the right tool name.
+    assertObjectJsonSchema(definition.parameters)
+    assertSupportedJsonSchema(definition.output.schema)
+    hostRecall = definition
     if (definition.name === 'recall') recallRegistered += 1
     return () => { recallUnregistered += 1 }
   },
 })
+await context.loader.await()
 assert.equal(recallRegistered, 1)
-removeTools()
-assert.equal(recallUnregistered, 1)
-console.log('OK: late dsh-tools service mounts and disposes recall')
+assert.deepEqual(hostRecall.output.schema.required, ['text'])
+await assert.rejects(() => hostRecall.execute({ query: 123 }, {}), { name: 'ToolArgsError' })
+assert.match((await hostRecall.execute({}, {})).text, /No session is available/)
+assert.equal(recallUnregistered, 0)
+console.log('OK: late dsh-tools service mounts exactly one canonical recall')
 
 // The commands plugin registered during loader startup (inject-gated: it
 // waited for the pre-start registry above), so both commands are already
@@ -162,15 +275,8 @@ assert.equal(recallCommandMounted, 1)
 await removeIsolatedCommands()
 console.log('OK: sibling tools/commands scopes stay isolated from the plugin')
 
-// Re-mount both services and leave them present. Disposing the plugin fiber
-// must release the recall tool registration exactly once as part of plugin
-// teardown; the commands plugin stays retired (one-shot registration).
-context.provide('tools', {
-  register(definition) {
-    if (definition.name === 'recall') recallRegistered += 1
-    return () => { recallUnregistered += 1 }
-  },
-})
+// Disposing the owning tools unit must release its one registration. The
+// commands plugin stays retired (one-shot registration).
 context.provide('commands', {
   register(definition) {
     if (definition.name === 'blackhole-recall' || definition.name === 'blackhole-mode') {
@@ -183,13 +289,14 @@ context.provide('commands', {
     }
   },
 })
-assert.equal(recallRegistered, 2)
+assert.equal(recallRegistered, 1)
 assert.equal(recallCommandMounted, 1)
 
 await context.fiber.dispose()
-assert.equal(recallUnregistered, 2)
+assert.equal(recallUnregistered, 1)
 assert.equal(recallCommandUnmounted, 1)
 assert.equal(modeCommandUnmounted, 1)
-console.log('OK: plugin teardown releases the recall tool registration')
+assert.equal(modeRoutesRemoved.length, 5, `route disposers not released: ${JSON.stringify(modeRoutesRemoved)}`)
+console.log('OK: plugin teardown releases the recall tool registration AND the mode routes')
 await rm(root, { recursive: true, force: true })
 console.log('OK: loader composition + engine mount verified')

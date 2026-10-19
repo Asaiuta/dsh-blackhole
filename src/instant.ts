@@ -34,6 +34,8 @@
  * @module dsh-blackhole/instant
  */
 
+import { selectBudget } from './budget.ts'
+
 // ── tokenizer (VCC `_tokenize` / `_TOK_RE`) ────────────────────────────────
 
 const TOKEN_RE = /[a-zA-Z]+|[0-9]+|[^\sa-zA-Z0-9]|\s+/g
@@ -326,22 +328,30 @@ export function parseToolArguments(arguments_: string | undefined): Record<strin
  * string-valued argument, else nothing. The path fallback mirrors
  * pi-blackhole's `extractPath` so capitalized `Read`/`Edit`/`Write` calls
  * keep their target path even when no explicit mapping exists.
+ *
+ * A blank string counts as absent and the search continues. `path: ""` means
+ * "the working directory", so returning it would both render an empty argument
+ * and hide a later field that does say something (`fffind` sends
+ * `{path: "", pattern: "README api public interface"}` — the pattern is what
+ * the call is about).
  */
 export function pickToolKeyArg(
   name: string,
   parsed: Record<string, unknown> | null,
   keyFields: Readonly<Record<string, string>>,
 ): string | undefined {
+  const stated = (value: unknown): value is string =>
+    typeof value === 'string' && value.trim().length > 0
   const key = keyFields[name]
-  if (key !== undefined && parsed !== null && typeof parsed[key] === 'string') {
+  if (key !== undefined && parsed !== null && stated(parsed[key])) {
     return parsed[key] as string
   }
   if (parsed !== null) {
     for (const pathKey of PATH_KEYS) {
-      if (typeof parsed[pathKey] === 'string') return parsed[pathKey] as string
+      if (stated(parsed[pathKey])) return parsed[pathKey] as string
     }
     for (const value of Object.values(parsed)) {
-      if (typeof value === 'string') return value
+      if (stated(value)) return value
     }
   }
   return undefined
@@ -488,6 +498,13 @@ export interface RawBlock {
 /** Minimal structural view of a message source. */
 export interface RawSource {
   kind?: string
+  /**
+   * Producer-declared context form (`snapshot` / `catalog` / `notice` / …),
+   * orthogonal to `kind`. Real sessions carry it on the re-injected runtime
+   * snapshot (`kind: 'runtime-context'`, `form: 'snapshot'`); the ledger uses
+   * it to keep injected context out of the quoted-instructions section.
+   */
+  form?: string
   plugin?: string
   callId?: string
 }
@@ -507,7 +524,7 @@ export interface CompilerNode {
   message: RawMessage
 }
 
-export type InstantEntryKind = 'text' | 'reasoning' | 'tool' | 'tool-error' | 'media' | 'note' | 'checkpoint'
+export type InstantEntryKind = 'text' | 'reasoning' | 'tool' | 'tool-error' | 'media' | 'note' | 'checkpoint' | 'pointer'
 
 /** One compiled entry of the checkpoint view. */
 export interface InstantEntry {
@@ -764,6 +781,9 @@ export function compileInstantRegion(
   const resultSeqByCallId = new Map<string, number>()
   const callNameByCallId = new Map<string, string>()
   const errorResultSeqs = new Set<number>()
+  const resultSeqs = new Set<number>()
+  const callSeqByCallId = new Map<string, number>()
+  const callSeqByResultSeq = new Map<number, number>()
   for (const node of nodes) {
     const message = node.message
     if (message === null || message === undefined || message.content === undefined) continue
@@ -774,18 +794,36 @@ export function compileInstantRegion(
       const toolMessage = message as RawMessage & { toolCallId?: unknown; isError?: unknown }
       const toolCallId = typeof toolMessage.toolCallId === 'string' ? toolMessage.toolCallId : undefined
       if (toolCallId !== undefined) resultSeqByCallId.set(toolCallId, node.seq)
+      resultSeqs.add(node.seq)
       if (toolMessage.isError === true) errorResultSeqs.add(node.seq)
       continue
     }
     for (const block of message.content) {
       if (block.type === 'tool-call' && typeof block.id === 'string') {
+        callSeqByCallId.set(block.id, node.seq)
         if (typeof block.name === 'string' && block.name.length > 0) {
           callNameByCallId.set(block.id, block.name)
         }
       } else if (block.type === 'tool-result' && typeof block.toolCallId === 'string') {
         resultSeqByCallId.set(block.toolCallId, node.seq)
+        resultSeqs.add(node.seq)
         if (block.isError === true) errorResultSeqs.add(node.seq)
       }
+    }
+  }
+  for (const node of nodes) {
+    const message = node.message
+    if (message.role === 'tool') {
+      const toolMessage = message as RawMessage & { toolCallId?: unknown }
+      if (typeof toolMessage.toolCallId === 'string') {
+        const callSeq = callSeqByCallId.get(toolMessage.toolCallId)
+        if (callSeq !== undefined) callSeqByResultSeq.set(node.seq, callSeq)
+      }
+    }
+    for (const block of message.content ?? []) {
+      if (block.type !== 'tool-result' || typeof block.toolCallId !== 'string') continue
+      const callSeq = callSeqByCallId.get(block.toolCallId)
+      if (callSeq !== undefined) callSeqByResultSeq.set(node.seq, callSeq)
     }
   }
 
@@ -1125,62 +1163,89 @@ export function compileInstantRegion(
     }
   }
 
+  // Every tool result needs a direct recall route even when its call row was
+  // merged, capped, hidden, or separated by many unrelated events. These
+  // pointers enter the same selector as ordinary entries and are newest, so
+  // lower-value transcript rows yield before navigability does.
+  for (const resultSeq of [...resultSeqs].sort((a, b) => a - b)) {
+    const callSeq = callSeqByResultSeq.get(resultSeq)
+    const from = callSeq === undefined ? '' : ` from seq ${callSeq}`
+    pushEntry(resultSeq, `* result ${resultSeq} (seq ${resultSeq}${from ? `;${from}` : ''})`, 'pointer')
+  }
+
+  // A structured outer checkpoint may own the sole budget decision. Avoid a
+  // redundant selection pass when the entry set already fits the supplied cap.
+  if (stats.tokens <= maxTokens) return { entries, stats, capped: false }
+
   // ── cap enforcement ────────────────────────────────────────────────────
   // Drop the oldest tool/media/note rows first, then the oldest
   // text/reasoning rows; the newest content always survives. A note entry
   // records what was elided (with the seq range) so the loss stays explicit.
-  let total = stats.tokens
-  let capped = false
-  if (total > maxTokens && entries.length > 0) {
-    capped = true
-    const priority = (kind: InstantEntryKind): number =>
-      kind === 'tool' || kind === 'media' || kind === 'note' ? 0 : 1
-    const order = entries
-      .map((entry, index) => ({ entry, index }))
-      .sort((a, b) => priority(a.entry.kind) - priority(b.entry.kind) || a.index - b.index)
-    const removed: InstantEntry[] = []
-    while (total > maxTokens && order.length > 1) {
-      const next = order.shift()
-      if (next === undefined) break
-      const entry = next.entry
-      total -= estimated.get(entry) ?? 0
-      removed.push(entry)
-      if (entry.kind === 'tool') stats.elidedToolRows += 1
-      stats.elidedRows += 1
+  const originalEntries = [...entries]
+  const candidates = originalEntries.map((entry, index) => ({
+    id: `instant:${index}:${entry.seq}:${entry.kind}`,
+    kind: entry.kind === 'pointer' ? 'pointer' as const : 'history' as const,
+    text: entry.text,
+    cost: estimateEntryTokens(entry.text),
+    priority: entry.seq * 10 + (entry.kind === 'text' ? 2 : entry.kind === 'tool-error' ? 4 : 0),
+    gain: Math.max(1, entry.seq + (entry.kind === 'tool-error' ? 100 : entry.kind === 'text' ? 50 : 0)),
+    mandatory: entry.kind === 'pointer',
+    dependsOn: [],
+    sourceSeqs: entry.seq >= 0 ? [entry.seq] : [],
+    coverage: [entry.kind],
+  }))
+  const plan = selectBudget(candidates, maxTokens, {
+    omissionFor: (omitted) => {
+      if (omitted.length === 0) return undefined
+      const seqs = omitted.flatMap((candidate) => candidate.sourceSeqs).sort((a, b) => a - b)
+      if (seqs.length === 0) return undefined
+      const uniqueSeqs = [...new Set(seqs)]
+      const span = uniqueSeqs[0] === uniqueSeqs.at(-1)
+        ? `seq ${uniqueSeqs[0]}`
+        : `seqs ${uniqueSeqs[0]}-${uniqueSeqs.at(-1)}`
+      const noteText = `[${omitted.length} entries elided: ${span}]`
+      return {
+        id: 'instant:omitted-span',
+        kind: 'pointer',
+        text: noteText,
+        cost: estimateEntryTokens(noteText) + 2,
+        priority: 0,
+        gain: 0,
+        mandatory: false,
+        dependsOn: [],
+        sourceSeqs: uniqueSeqs,
+        coverage: ['omitted'],
+      }
+    },
+  })
+  const indexById = new Map(candidates.map((candidate, index) => [candidate.id, index]))
+  const retained = plan.selected.flatMap((candidate) => {
+    if (candidate.id === 'instant:omitted-span') {
+      return [{ seq: -1, text: candidate.text, kind: 'note' as const }]
     }
-    // `removed` is a real deletion, not just a reporting list.  Keep the
-    // returned entries, stats.entries, and stats.tokens consistent with the
-    // actual checkpoint text; otherwise callers receive capped=true while the
-    // supposedly elided rows are still emitted.
-    if (removed.length > 0) {
-      const removedSet = new Set(removed)
-      const retained = entries.filter((entry) => !removedSet.has(entry))
-      entries.length = 0
-      entries.push(...retained)
-      stats.entries = entries.length
-    }
-    // The note itself costs tokens, so it is only added when the cap still
-    // has room (and never itself elided).
-    if (removed.length > 0 && (total + 24) <= maxTokens && entries.length > 0) {
-      const seqs = removed
-        .map((entry) => entry.seq)
-        .filter((seq) => seq >= 0)
-        .sort((a, b) => a - b)
-      const span = seqs.length === 0 ? '' : seqs[0] === seqs[seqs.length - 1]
-        ? `seq ${seqs[0]}`
-        : `seqs ${seqs[0]}-${seqs[seqs.length - 1]}`
-      const kindLabel = stats.elidedToolRows > 0 ? 'tool/result' : 'earlier'
-      const noteText = removed.length === 1
-        ? `[1 ${kindLabel} entry elided: ${span}]`
-        : `[${removed.length} ${kindLabel} entries elided: ${span}]`
-      const tokens = estimateEntryTokens(noteText)
-      entries.unshift({ seq: -1, text: noteText, kind: 'note' })
-      stats.entries = entries.length
-      stats.tokens = total + tokens
-    } else {
-      stats.tokens = total
-    }
+    const index = indexById.get(candidate.id)
+    return index === undefined ? [] : [originalEntries[index]]
+  })
+  const orderedRetained = retained.sort((left, right) => {
+    if (left.kind === 'note') return -1
+    if (right.kind === 'note') return 1
+    const leftIndex = originalEntries.indexOf(left)
+    const rightIndex = originalEntries.indexOf(right)
+    return leftIndex - rightIndex
+  })
+  entries.length = 0
+  entries.push(...orderedRetained)
+  const removed = plan.omitted.flatMap((candidate) => {
+    const index = indexById.get(candidate.id)
+    return index === undefined ? [] : [originalEntries[index]]
+  })
+  for (const entry of removed) {
+    if (entry.kind === 'tool') stats.elidedToolRows += 1
   }
+  stats.elidedRows += removed.length
+  stats.entries = entries.length
+  stats.tokens = entries.reduce((sum, entry) => sum + estimateEntryTokens(entry.text), 0)
+  const capped = removed.length > 0
 
   return { entries, stats, capped }
 }

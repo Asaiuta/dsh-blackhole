@@ -32,8 +32,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import type { LlmCallConfig, Message } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { resolveEndpoints, HybridCompactionConfigSchema } from './config.ts'
-import type { HybridCompactionConfig, ResolvedResponsesEndpoint } from './config.ts'
+import { CHECKPOINT_FORMATS, resolveEndpoints, HybridCompactionConfigSchema } from './config.ts'
+import type { CheckpointFormat, HybridCompactionConfig, ResolvedResponsesEndpoint } from './config.ts'
 import { RemoteCompactionStateStore } from './remote-state.ts'
 import { buildRemoteCompactionSummaryText, callResponsesCompactionV2, dshMessagesToResponseItems, toolSchemasToResponseTools } from './responses-v2.ts'
 import {
@@ -43,14 +43,20 @@ import {
 import type { SummarizationInput, SummaryResult } from './engine-shared.ts'
 import {
   compileInstantRegion, compileNoisePatterns, DEFAULT_INSTANT_OPTIONS,
+  isCheckpointSource,
   DEFAULT_NOISE_PATTERNS, DEFAULT_TOOL_KEY_FIELDS, DEFAULT_ARG_TOOLS,
   estimateMessagesTokens, joinInstantEntries,
 } from './instant.ts'
 import type { InstantCompileOptions, InstantStats, RawMessage } from './instant.ts'
 import { compileBlackholeSummary, previousCheckpointSummary } from './blackhole-summary.ts'
 import type { BlackholeMessage } from './blackhole-summary.ts'
-import { registerRecallTool, adaptRecallSession } from './recall.ts'
-import type { RecallEvent, RecallSession, RecallToolRegistry } from './recall.ts'
+import { DEFAULT_INDEX_OPTIONS, autoIndexOptions, renderIndexCheckpoint } from './index-format.ts'
+import type { ResolvedIndexOptions } from './index-format.ts'
+import { DEFAULT_LEDGER_OPTIONS, renderLedger } from './ledger.ts'
+import type { ResolvedLedgerOptions } from './ledger.ts'
+import { renderPreview as renderModePreview } from './preview.ts'
+import type { ModePreview } from './preview.ts'
+import type { RecallEvent } from './recall.ts'
 import { deriveSessionMessage, readSessionEvents } from './session-access.ts'
 import type { SessionEventSource } from './session-access.ts'
 import {
@@ -116,6 +122,20 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
   private fallbackMode: 'instant' | 'instant-then-llm' | 'llm'
   /** Config-resolved fallback chain (what `/blackhole-mode reset` restores). */
   private readonly configFallbackMode: 'instant' | 'instant-then-llm' | 'llm'
+  /**
+   * Checkpoint body format: `blackhole` (VCC entries + `(seq N)` pointers),
+   * `ledger` (verbatim P/F/C/W atoms) or `index` (one `#seq` row per tool
+   * result + verbatim diagnostics). Orthogonal to the fallback chain.
+   */
+  private format: CheckpointFormat = 'blackhole'
+  /** Config-resolved format (what `/blackhole-mode reset` restores). */
+  private readonly configFormat: CheckpointFormat = 'blackhole'
+  /** Budgets for the ledger format. */
+  private readonly ledgerOptions: ResolvedLedgerOptions
+  /** Budgets for the index format. */
+  private readonly indexOptions: ResolvedIndexOptions = DEFAULT_INDEX_OPTIONS
+  /** Per-session format override, keyed by session id; empty = follow `format`. */
+  private readonly sessionFormats = new Map<string, CheckpointFormat>()
   /** Remote Responses gate; `/blackhole-mode remote off` closes it, persistently. */
   private remoteEnabled = true
   /** Directory the sticky `/blackhole-mode` override file lives in, if resolvable. */
@@ -137,6 +157,8 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
       stripNoiseXml, noisePatterns, toolKeyFields, toolArgTools, hideTools,
       toolErrorChars, bashCap, collapseSkills, stripSelfTalk, mergeToolLines,
       toolsPerTurn,
+      format, ledgerBudget, ledgerTimelineBudget, ledgerAtomChars, ledgerAnchors, ledgerKBudget,
+      indexBudget, diagnosticsBudget, requirementBudget, requirementCount, failChars, requirementChars,
       ...baseConfig
     } = config
     super(ctx, baseConfig)
@@ -175,11 +197,48 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
       ? (explicit as 'instant' | 'instant-then-llm' | 'llm')
       : (fallbackToLlm === false ? 'instant' : 'instant')
     this.configFallbackMode = this.fallbackMode
+
+    // Checkpoint format is a separate axis from the fallback chain: it decides
+    // the shape of the body, not which backend writes it.
+    const explicitFormat = format?.trim()
+    if (explicitFormat !== undefined && explicitFormat.length > 0
+      && !(CHECKPOINT_FORMATS as readonly string[]).includes(explicitFormat)) {
+      throw new Error(
+        `format must be one of ${CHECKPOINT_FORMATS.join(', ')}; got ${JSON.stringify(explicitFormat)}`,
+      )
+    }
+    this.format = explicitFormat !== undefined && explicitFormat.length > 0
+      ? (explicitFormat as CheckpointFormat)
+      : 'blackhole'
+    this.configFormat = this.format
+    this.ledgerOptions = {
+      ledgerBudget: ledgerBudget ?? DEFAULT_LEDGER_OPTIONS.ledgerBudget,
+      timelineBudget: ledgerTimelineBudget ?? DEFAULT_LEDGER_OPTIONS.timelineBudget,
+      atomChars: ledgerAtomChars ?? DEFAULT_LEDGER_OPTIONS.atomChars,
+      anchors: ledgerAnchors ?? DEFAULT_LEDGER_OPTIONS.anchors,
+      kBudget: ledgerKBudget ?? DEFAULT_LEDGER_OPTIONS.kBudget,
+    }
+    this.indexOptions = {
+      indexBudget: indexBudget ?? DEFAULT_INDEX_OPTIONS.indexBudget,
+      diagnosticsBudget: diagnosticsBudget ?? DEFAULT_INDEX_OPTIONS.diagnosticsBudget,
+      requirementBudget: requirementBudget ?? DEFAULT_INDEX_OPTIONS.requirementBudget,
+      requirementCount: requirementCount ?? DEFAULT_INDEX_OPTIONS.requirementCount,
+      failChars: failChars ?? DEFAULT_INDEX_OPTIONS.failChars,
+      requirementChars: requirementChars ?? DEFAULT_INDEX_OPTIONS.requirementChars,
+    }
     // Re-apply the sticky runtime override (if any) over the config defaults;
     // a corrupt or foreign file is ignored, config remains the durable truth.
     const modeOverride = loadRuntimeModeOverride(this.modeStateDir)
     if (modeOverride?.fallbackMode !== undefined) this.fallbackMode = modeOverride.fallbackMode
     if (modeOverride?.remoteEnabled !== undefined) this.remoteEnabled = modeOverride.remoteEnabled
+    if (modeOverride?.format !== undefined) this.format = modeOverride.format
+    if (modeOverride?.sessionFormats !== undefined) {
+      for (const [sessionId, value] of Object.entries(modeOverride.sessionFormats)) {
+        if ((CHECKPOINT_FORMATS as readonly string[]).includes(value)) {
+          this.sessionFormats.set(sessionId, value as CheckpointFormat)
+        }
+      }
+    }
 
     const noiseList = noisePatterns !== undefined && noisePatterns.length > 0
       ? noisePatterns : DEFAULT_NOISE_PATTERNS
@@ -208,40 +267,6 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     this.checkpointScale = checkpointScale ?? 0.1
     this.checkpointCap = checkpointCap ?? 65536
 
-    // dsh-tools and dsh-commands are optional host services. Probe them via
-    // `get()` (a direct undeclared property read makes Cordis throw), and also
-    // observe `internal/service` so late-loaded profiles receive both recall
-    // surfaces. Listeners and registry disposers belong to this plugin fiber.
-    const releaseRecallRegistration = (surface: string, disposer: (() => void) | undefined): void => {
-      if (disposer === undefined) return
-      try {
-        disposer()
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        ctx.logger.warn(`dsh-blackhole: failed to release ${surface} recall registration (${message})`)
-      }
-    }
-    let recallToolRegistry: RecallToolRegistry | undefined
-    let recallToolDisposer: (() => void) | undefined
-    const attachRecallTool = (candidate: unknown): void => {
-      if (candidate === recallToolRegistry) return
-      releaseRecallRegistration('tool', recallToolDisposer)
-      recallToolDisposer = undefined
-      recallToolRegistry = undefined
-      if (typeof (candidate as { register?: unknown } | null)?.register !== 'function') return
-      const tools = candidate as RecallToolRegistry
-      try {
-        const disposer = registerRecallTool(tools, (exec): RecallSession | undefined => {
-          const candidate = exec as { agent?: { session?: unknown } } | undefined
-          return adaptRecallSession(candidate?.agent?.session)
-        })
-        recallToolRegistry = tools
-        recallToolDisposer = typeof disposer === 'function' ? disposer : undefined
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        ctx.logger.warn(`dsh-blackhole: optional recall tool registration failed (${message})`)
-      }
-    }
     // The /blackhole-mode controller: the only mutable seam over the engine's
     // runtime-switchable state (fallback chain + remote gate). Every switch
     // persists into the plugin state dir and is re-applied on the next DSH
@@ -262,32 +287,33 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
         this.remoteEnabled = enabled
         this.persistModeOverride()
       },
+      getFormat: (sessionId) =>
+        (sessionId !== undefined ? this.sessionFormats.get(sessionId) : undefined) ?? this.format,
+      getFormatDefault: () => this.configFormat,
+      setFormat: (format, sessionId) => {
+        if (format !== undefined && !(CHECKPOINT_FORMATS as readonly string[]).includes(format)) {
+          throw new Error(`invalid checkpoint format: ${format}`)
+        }
+        if (sessionId !== undefined) {
+          if (format === undefined) this.sessionFormats.delete(sessionId)
+          else this.sessionFormats.set(sessionId, format)
+        } else {
+          this.format = format ?? this.configFormat
+        }
+        this.persistModeOverride()
+      },
+      listSessionFormats: () => Object.fromEntries(this.sessionFormats),
       resetRuntimeMode: () => {
         clearRuntimeModeOverride(this.modeStateDir)
         this.fallbackMode = this.configFallbackMode
         this.remoteEnabled = true
+        this.format = this.configFormat
+        this.sessionFormats.clear()
       },
       describeEndpoints: () => this.describeEndpoints(),
     }
-    const safeContext = ctx as unknown as {
-      get?: (name: string, strict?: boolean) => unknown
-      on?: (name: string, listener: (...args: unknown[]) => void, options?: { global?: boolean }) => unknown
-    }
-    attachRecallTool(safeContext.get?.('tools'))
-    // Cordis service notifications carry an isolation filter. A global
-    // listener would also see sibling/agent-scoped registries and could bind
-    // the wrong tools service into this plugin. Command registration is NOT
-    // done here: the probe-and-observe approach cannot see the host plane
-    // from inside the preset's isolated compaction group — the dedicated
-    // `blackhole-commands` plugin (inject: commands + compaction) owns it.
-    safeContext.on?.('internal/service', (name, value) => {
-      if (name === 'tools') attachRecallTool(value)
-    })
-    ctx.effect(() => () => {
-      releaseRecallRegistration('tool', recallToolDisposer)
-      recallToolDisposer = undefined
-      recallToolRegistry = undefined
-    }, 'dsh-blackhole recall tool')
+    // Recall registration belongs to the tools plugin on both planes. The
+    // engine must not also register into an inherited preset tool scope.
   }
 
   /** Token floor for the compiled checkpoint (scaled by the shadowed size). */
@@ -320,6 +346,10 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     const saved = saveRuntimeModeOverride(this.modeStateDir, {
       fallbackMode: this.fallbackMode,
       remoteEnabled: this.remoteEnabled,
+      format: this.format,
+      sessionFormats: this.sessionFormats.size > 0
+        ? Object.fromEntries(this.sessionFormats)
+        : undefined,
     })
     if (!saved) {
       this.ctx.logger.warn(
@@ -329,6 +359,20 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
   }
 
   protected async summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult> {
+    signal?.throwIfAborted()
+    // The ledger and index formats are *formats*, not backends: they never call
+    // a model, so they short-circuit both the remote gate and the fallback chain.
+    // The recall tool stays registered either way, which is what keeps the
+    // "why did we choose X" question answerable from the session log.
+    const format = this.resolveFormat(agent)
+    if (format === 'ledger' || format === 'index') await this.state?.remove(agent.id)
+    if (format === 'ledger') {
+      return this.ledgerSummarize(input, agent, signal)
+    }
+    if (format === 'index') {
+      return this.indexSummarize(input, agent, signal)
+    }
+
     const target = conversationTarget(agent)
 
     // No route info → local compiler (it needs no provider).
@@ -459,11 +503,46 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     return `${trimmed}/v1/responses`
   }
 
+  /** Checkpoint format in effect for this agent (session override wins). */
+  protected resolveFormat(agent: Agent): CheckpointFormat {
+    const sessionId = (agent as unknown as { session?: { id?: string } }).session?.id
+    return (sessionId !== undefined ? this.sessionFormats.get(sessionId) : undefined) ?? this.format
+  }
+
   /**
-   * The local deterministic branch: compile the shadowed region with the
-   * VCC-style compiler at zero LLM cost.
+   * Render both compression modes over the built-in sample region.
+   *
+   * The settings page shows this instead of describing the difference: the
+   * demo runs the same two renderers a real compaction runs, with the live
+   * compiler/ledger options, so it cannot advertise a format the engine no
+   * longer emits. Read-only: no session, no storage, no network.
    */
-  protected instantSummarize(input: SummarizationInput, agent: Agent): SummaryResult {
+  renderPreview(): ModePreview {
+    return renderModePreview({
+      instant: this.compiler,
+      ledger: this.ledgerOptions,
+      index: this.indexOptions,
+      capFor: (sourceTokens: number) => Math.min(
+        this.checkpointCap,
+        Math.max(this.compileMaxTokens, Math.floor(sourceTokens * this.checkpointScale)),
+      ),
+    })
+  }
+
+  /**
+   * The verbatim-ledger branch: deterministic, zero LLM calls, and — unlike
+   * the compiled branch — it carries paths and failure lines byte-for-byte.
+   *
+   * The trade-off is deliberate and measured: a ledger keeps 95.8% of paths and
+   * 100% of hard failure lines at a 60x ratio, but it contains no prose at all,
+   * so "why was X rejected" can only be answered through recall.
+   */
+  protected ledgerSummarize(
+    input: SummarizationInput,
+    agent: Agent,
+    signal?: AbortSignal,
+  ): SummaryResult {
+    signal?.throwIfAborted()
     const session = agent.session
     const seqs = resolveRegionSeqs(session, [...input.messages])
     const nodes = [...input.messages].map((message, index) => ({
@@ -471,19 +550,132 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
       message: message as unknown as RawMessage,
     }))
     const shadowedTokens = estimateMessagesTokens(nodes.map((node) => node.message))
+    // Ledgers accumulate: the superseded checkpoint's atoms are merged in, so a
+    // second compaction does not silently drop the paths recorded by the first.
+    const previous = previousCheckpointSummary([...input.messages] as unknown as BlackholeMessage[])
+    const ledger = renderLedger(nodes, { ...this.ledgerOptions, maxTokens: this.localCheckpointCap(shadowedTokens) }, previous)
+    if (ledger.text.trim().length === 0) {
+      throw new Error('ledger format produced no content for the shadowed region')
+    }
+    // Same fail-fast contract as the compiled branch: a checkpoint that does
+    // not shrink the region must not be committed (the parent would retry
+    // forever), so surface it as a compaction error instead.
+    const estimated = estimateMessagesTokens([
+      { content: [{ type: 'text', text: ledger.text }] } as RawMessage,
+    ]) + 64
+    if (estimated >= shadowedTokens) {
+      throw new Error(
+        `ledger checkpoint does not shrink the shadowed region ` +
+        `(${estimated} >= ${shadowedTokens} tokens)`,
+      )
+    }
+    this.ctx.logger.info(
+      `ledger compaction: ${ledger.stats.paths} paths / ${ledger.stats.fails} fails / ` +
+      `${ledger.stats.commands} commands / ${ledger.stats.requirements} requirements / ` +
+      `${ledger.stats.timeline} writes, ` +
+      `${ledger.stats.tokens} tokens (shadowed ${shadowedTokens}, ${ledger.stats.elided} atoms elided)`,
+    )
+    return {
+      summary: [{ type: 'text', text: ledger.text }],
+      provider: 'ledger',
+      model: 'verbatim-atoms',
+      rawOutput: [{ type: 'text', text: ledger.text }],
+    }
+  }
+
+  /**
+   * The `format: index` branch: one `#seq` row per tool result, plus the
+   * hard-failure lines and the user's instructions verbatim.
+   *
+   * It exists because the other two formats each lose exactly what the other
+   * keeps. Measured on a real 285-node session: the ledger retains 14/14 deep
+   * diagnostics but leaves 137/152 results without any address, while the
+   * compiled branch points at all 152 but keeps 1/14 of those diagnostics. An
+   * index row costs ~13 tokens, so carrying both came to 2,667 tokens against
+   * the ledger's 6,525 and the compiled branch's 13,639.
+   */
+  protected indexSummarize(
+    input: SummarizationInput,
+    agent: Agent,
+    signal?: AbortSignal,
+  ): SummaryResult {
+    signal?.throwIfAborted()
+    const session = agent.session
+    const seqs = resolveRegionSeqs(session, [...input.messages])
+    const nodes = [...input.messages].map((message, index) => ({
+      seq: seqs[index] ?? -1,
+      message: message as unknown as RawMessage,
+    }))
+    const shadowedTokens = estimateMessagesTokens(nodes.map((node) => node.message))
+    // Same accumulation rule as the ledger: a second compaction sees only the
+    // new trailing region, and without carrying the previous index every
+    // address recorded by the first checkpoint would become unreachable.
+    const previous = previousCheckpointSummary([...input.messages] as unknown as BlackholeMessage[])
+    // Pools sized to the region: a fixed 2048/768 elides 91 of 314 results on a
+    // TypeScript session and keeps 21 of 54 failure lines, which breaks the one
+    // promise this format makes. The pools are ceilings, so growing them costs
+    // nothing on a region that fits inside the smaller number.
+    const index = renderIndexCheckpoint(nodes, {
+      ...this.indexOptions,
+      ...autoIndexOptions(nodes, previous, { ...this.indexOptions, requirementCount: this.options.requirementCount }),
+      maxTokens: this.localCheckpointCap(shadowedTokens),
+    }, previous)
+    if (index.text.trim().length === 0) {
+      throw new Error('index format produced no content for the shadowed region')
+    }
+    // Same fail-fast contract as the other local branches: a checkpoint that
+    // does not shrink the region must not be committed, or the parent retries
+    // forever.  A region with no results (pure prose) legitimately produces no
+    // index rows, so only a non-shrinking result with content is an error.
+    const estimated = estimateMessagesTokens([
+      { content: [{ type: 'text', text: index.text }] } as RawMessage,
+    ]) + 64
+    if (estimated >= shadowedTokens && index.stats.indexed > 0) {
+      throw new Error(
+        `index checkpoint does not shrink the shadowed region ` +
+        `(${estimated} >= ${shadowedTokens} tokens)`,
+      )
+    }
+    this.ctx.logger.info(
+      `index compaction: ${index.stats.indexed}/${index.stats.results} results indexed ` +
+      `(${index.stats.elided} elided) / ${index.stats.diagnostics} diagnostics / ` +
+      `${index.stats.requirements} requirements, ` +
+      `${index.stats.tokens} tokens (shadowed ${shadowedTokens})`,
+    )
+    return {
+      summary: [{ type: 'text', text: index.text }],
+      provider: 'index',
+      model: 'address-index',
+      rawOutput: [{ type: 'text', text: index.text }],
+    }
+  }
+
+  /**
+   * The local deterministic branch: compile the shadowed region with the
+   * VCC-style compiler at zero LLM cost.
+   */
+  protected instantSummarize(input: SummarizationInput, agent: Agent): SummaryResult {
+    const session = agent.session
+    const allSeqs = resolveRegionSeqs(session, [...input.messages])
+    const allNodes = [...input.messages].map((message, index) => ({
+      seq: allSeqs[index] ?? -1,
+      message: message as unknown as RawMessage,
+    }))
+    const nodes = allNodes.filter((node) => !isCheckpointSource(node.message.source))
+    const seqs = nodes.map((node) => node.seq)
+    const shadowedTokens = estimateMessagesTokens(nodes.map((node) => node.message))
     const cap = Math.min(
       this.checkpointCap,
       Math.max(this.compileMaxTokens, Math.floor(shadowedTokens * this.checkpointScale)),
     )
-    const compiled = compileInstantRegion(nodes, this.compiler, cap)
-    const briefText = joinInstantEntries(compiled.entries)
+    const compiled = compileInstantRegion(nodes, this.compiler, Number.MAX_SAFE_INTEGER)
     const text = compileBlackholeSummary({
-      messages: [...input.messages] as unknown as BlackholeMessage[],
+      messages: nodes.map((node) => node.message) as unknown as BlackholeMessage[],
       seqs,
       previousSummary: previousCheckpointSummary(
         [...input.messages] as unknown as BlackholeMessage[],
       ),
-      briefTranscript: briefText,
+      briefEntries: compiled.entries,
       maxTokens: cap,
     })
     if (text.trim().length === 0) {
@@ -511,6 +703,10 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
       model: 'vcc-compiler',
       rawOutput: [{ type: 'text', text }],
     }
+  }
+
+  private localCheckpointCap(shadowedTokens: number): number {
+    return Math.min(this.checkpointCap, Math.max(this.compileMaxTokens, Math.floor(shadowedTokens * this.checkpointScale)))
   }
 
   /** The native one-shot LLM branch (basic's summarizeWithLlm contract). */

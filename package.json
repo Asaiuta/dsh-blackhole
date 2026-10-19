@@ -1,7 +1,7 @@
 {
   "name": "dsh-blackhole",
   "description": "Dual-pipeline compaction for DeepSeek Harness: official server-side Responses compaction v2 for OpenAI-routed targets, with a deterministic VCC-style local compiler (zero model calls) as the default fallback and for every other provider.",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -19,21 +19,33 @@
       "default": "./lib/tools-plugin.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./http": {
+      "types": "./lib/types/http-plugin.d.ts",
+      "default": "./lib/http-plugin.js"
+    },
+    "./client": "./lib/client.js"
   },
   "dsh": {
     "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
     }
   },
   "files": [
-    "lib",
-    "cordis.patch.yml",
+    "CHANGELOG.md",
+    "LICENSE",
     "README.md",
     "README.zh-CN.md",
-    "CHANGELOG.md",
-    "LICENSE"
+    "cordis.patch.yml",
+    "lib"
   ],
   "scripts": {
     "prepare": "node build.mjs",
@@ -52,6 +64,7 @@
     "@deepseek-ai/dsh-compaction-basic": "*",
     "@deepseek-ai/dsh-llm": "*",
     "@deepseek-ai/dsh-session": "*",
+    "@deepseek-ai/dsh-tools": "*",
     "@deepseek-ai/schemastery": "*"
   },
   "peerDependenciesMeta": {

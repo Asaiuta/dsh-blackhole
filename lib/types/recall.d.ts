@@ -2,10 +2,8 @@
  * DSH recall/search seam adapted from pi-blackhole's unified recall tool.
  *
  * The core is runtime-independent: it indexes the durable DSH session event
- * log through `deriveEventMessage()`.  `registerRecallTool()` deliberately
- * accepts a structural registry instead of importing dsh-tools, allowing the
- * same package to run against DSH profiles where that optional package is
- * supplied by the host.
+ * log through `deriveEventMessage()`. The host-facing registration adapter
+ * lives in recall-tool.ts so search and author definitions stay runtime-free.
  */
 import type { BlackholeMessage } from './blackhole-summary.ts';
 import type { RecallFileMatch, RecallFileOperation } from './recall-files.ts';
@@ -20,6 +18,8 @@ export interface RecallEvent {
 export interface RecallSession {
     readonly events: readonly RecallEvent[];
     readonly deriveEventMessage: (event: unknown) => BlackholeMessage | null;
+    readonly sessionId?: string;
+    readonly lineageId?: string;
     /** Optional host-provided active-lineage projection. */
     readonly lineageSeqs?: readonly number[];
 }
@@ -81,9 +81,6 @@ export interface RecallToolDefinition {
         text: string;
     }>;
 }
-export interface RecallToolRegistry {
-    register: (definition: RecallToolDefinition) => (() => void) | void;
-}
 export interface RecallToolContext {
     readonly session?: RecallSession;
 }
@@ -102,5 +99,3 @@ export declare function createRecallTool(getSession: (exec: unknown) => RecallSe
  * instance method — the adapter normalizes both behind one guard.
  */
 export declare function adaptRecallSession(session: unknown): RecallSession | undefined;
-/** Register recall into a host dsh-tools registry. */
-export declare function registerRecallTool(registry: RecallToolRegistry, getSession: (exec: unknown) => RecallSession | undefined): (() => void) | void;

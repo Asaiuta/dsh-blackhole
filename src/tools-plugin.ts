@@ -6,16 +6,15 @@
  * parameters, JSON-Schema argument validation, and the structured
  * `output.render` the desktop UI consumes.
  *
- * Mounted from the bundle patch's preset compaction group ([2]). The host
- * plane ([1], headless) keeps the engine's legacy probe-based attach, which
- * works there because the engine and the tools service share the host scope.
+ * Mounted on the host plane ([1], headless) and in the preset compaction
+ * group ([2]). This unit is the sole registration owner on each plane.
  *
  * @module dsh-blackhole/tools-plugin
  */
 
-import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
-import { adaptRecallSession, createRecallTool } from './recall.ts'
+import { adaptRecallSession } from './recall.ts'
+import { registerRecallTool } from './recall-tool.ts'
 import type { RecallSession } from './recall.ts'
 
 export const name = 'blackhole-tools'
@@ -45,11 +44,6 @@ function recallSessionFromExec(exec: unknown): RecallSession | undefined {
 export function apply(ctx: Context): void {
   const host = ctx as unknown as ToolsHostContext
   host.effect(function* () {
-    // The structural definition is author-DSL shaped but loosely typed (the
-    // compiler module stays dsh-tools-free). `as never` keeps the compiler
-    // from expanding DefineToolOptions' recursive Infer types against the
-    // loose record — the runtime wrapper performs the real validation.
-    const definition = createRecallTool(recallSessionFromExec)
-    yield host.tools.register(defineTool(definition as never))
+    yield registerRecallTool(host.tools, recallSessionFromExec)
   }, 'dsh-blackhole recall tool')
 }

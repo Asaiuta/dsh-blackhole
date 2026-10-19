@@ -109,6 +109,22 @@ export declare function responsesEndpointUrl(baseUrl: string): string;
  * - `llm`: legacy behavior — go straight to the native one-shot LLM summarizer.
  */
 export type CompactionFallbackMode = 'instant' | 'instant-then-llm' | 'llm';
+/**
+ * Checkpoint body format. Orthogonal to {@link CompactionFallbackMode}: the
+ * fallback chain decides *which backend* produces the checkpoint, this decides
+ * *what the checkpoint looks like*.
+ *
+ * - `blackhole` (default): compiled VCC entries with `(seq N)` recovery
+ *   pointers — keeps prose, drops verbatim paths;
+ * - `ledger`: verbatim P/F/C atoms + a write timeline — keeps verbatim paths
+ *   and failure lines, drops all prose (no "why");
+ * - `index`: one `#seq` row per tool result + verbatim failure lines + quoted
+ *   user instructions — every result stays reachable through `recall #N`
+ *   without copying any tool output, and no prose is kept.
+ */
+export type CheckpointFormat = 'blackhole' | 'ledger' | 'index';
+/** Every valid checkpoint format, for parsing command input. */
+export declare const CHECKPOINT_FORMATS: readonly CheckpointFormat[];
 /** Compiler knobs for the deterministic VCC-style branch. */
 export interface CompilerCompactionConfig {
     /** Token floor for the compiled checkpoint (scaled up by checkpointScale). Default 8192. */
@@ -162,6 +178,30 @@ export interface HybridCompactionConfig extends CompactionResponsesConfig, Compi
      * an explicit `fallbackToLlm: false` forces `instant` even when this is unset.
      */
     fallbackMode?: CompactionFallbackMode;
+    /**
+     * Checkpoint body format (see {@link CheckpointFormat}). Default `blackhole`.
+     * Runtime-switchable via `/blackhole-mode format <blackhole|ledger|index>`, with
+     * an optional per-session override (`/blackhole-mode format index session`).
+     */
+    format?: CheckpointFormat;
+    /** Token budget for the ledger fact section (P/F/C). Default 600. */
+    ledgerBudget?: number;
+    /** Token budget for the ledger write timeline. Default 400. */
+    ledgerTimelineBudget?: number;
+    /** Per-atom character cap in the ledger. Default 150. */
+    ledgerAtomChars?: number;
+    /** Anchor ledger atom lines to their source seq (`F#432 …`). Default true. */
+    ledgerAnchors?: boolean;
+    /** Token budget for the ledger `K` section (the agent's own conclusions). Default 0 (off). */
+    ledgerKBudget?: number;
+    /** Minimum pool sizes; content-based sizing includes the carried checkpoint. */
+    indexBudget?: number;
+    diagnosticsBudget?: number;
+    requirementBudget?: number;
+    /** Optional goals only; active rules always survive or fail with an explicit budget error. */
+    requirementCount?: number;
+    failChars?: number;
+    requirementChars?: number;
 }
 /** Endpoints + base policy + hybrid routing + local compiler knobs. */
 export declare const HybridCompactionConfigSchema: z<any, any, "plain">;

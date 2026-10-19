@@ -202,17 +202,20 @@ for (const [index, fixture] of fixtures.entries()) {
   result.unreferencedResults = lost
   result.supersededResults = superseded
 }
-const findings = results
-  .filter((r) => r.unreferencedResults.length > 0 || r.supersededResults.length > 0)
-if (findings.length > 0) {
-  console.log('== findings ==')
-  for (const r of findings) {
-    console.log(`- ${r.name}: ${r.unreferencedResults.length} blind tool-result seq(s)` +
-      (r.unreferencedResults.length > 0 ? ` (${r.unreferencedResults.join(', ')}) — no navigable path even via their call rows` : ''))
-    if (r.supersededResults.length > 0) {
-      console.log(`  + ${r.supersededResults.length} superseded duplicate result(s) — their call rows survive inside merged rows`)
-    }
-  }
+// A blind result is a checkpoint that lies about what is readable: the model
+// is told work happened, and given no way to look at it. That is a failure, not
+// a finding — "the original log still exists" is not a navigation path.
+const blind = results.filter((r) => r.unreferencedResults.length > 0)
+assert.equal(
+  blind.length,
+  0,
+  `blind tool-results (no navigable path, not even via their call rows): ${
+    blind.map((r) => `${r.name}: ${r.unreferencedResults.join(', ')}`).join('; ')}`,
+)
+const superseded = results.filter((r) => r.supersededResults.length > 0)
+for (const r of superseded) {
+  console.log(`note: ${r.name}: ${r.supersededResults.length} superseded duplicate result(s), ` +
+    'reachable through their surviving call rows')
 }
 
 console.log('EVAL BASELINE PASSED')

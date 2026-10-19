@@ -9,12 +9,22 @@
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import * as plugin from '../lib/tools-plugin.js'
+import { createRecallTool, registerRecallTool } from '../lib/index.js'
+import { assertObjectJsonSchema, assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
+
+// Regression: the previous host path passed this author DSL straight through.
+assert.throws(() => assertSupportedJsonSchema(createRecallTool(() => undefined).output.schema), /required/)
 
 // ── 1. registration through the inject-gated apply ──────────────────────
 const registered = []
 const ctx = new Context()
 ctx.provide('tools', {
-  register(definition) { registered.push(definition); return () => {} },
+  register(definition) {
+    assertObjectJsonSchema(definition.parameters)
+    assertSupportedJsonSchema(definition.output.schema)
+    registered.push(definition)
+    return () => {}
+  },
 })
 ctx.logger.info = () => {}; ctx.logger.warn = () => {}; ctx.logger.error = () => {}; ctx.logger.debug = () => {}
 plugin.apply(ctx)
@@ -65,6 +75,21 @@ assert.match(noSession.text, /No session is available for recall/)
 // ── 5. render projects the canonical value ──────────────────────────────
 const blocks = tool.output.render({}, { text: 'rendered body' })
 assert.deepEqual(blocks, [{ type: 'text', text: 'rendered body' }])
+
+// The exported host adapter and preset plugin must register identical schemas.
+let hostTool
+let released = 0
+const dispose = registerRecallTool({ register(definition) {
+  assertObjectJsonSchema(definition.parameters)
+  assertSupportedJsonSchema(definition.output.schema)
+  hostTool = definition
+  return () => { released++ }
+} }, () => undefined)
+assert.deepEqual(hostTool.parameters, tool.parameters)
+assert.deepEqual(hostTool.output.schema, tool.output.schema)
+dispose()
+assert.equal(released, 1)
+await ctx.fiber.dispose()
 
 console.log('OK: blackhole-tools plugin (defineTool wrapper, validation, exec, render)')
 console.log('ALL TOOLS PLUGIN TESTS PASSED')

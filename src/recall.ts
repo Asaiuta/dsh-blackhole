@@ -2,10 +2,8 @@
  * DSH recall/search seam adapted from pi-blackhole's unified recall tool.
  *
  * The core is runtime-independent: it indexes the durable DSH session event
- * log through `deriveEventMessage()`.  `registerRecallTool()` deliberately
- * accepts a structural registry instead of importing dsh-tools, allowing the
- * same package to run against DSH profiles where that optional package is
- * supplied by the host.
+ * log through `deriveEventMessage()`. The host-facing registration adapter
+ * lives in recall-tool.ts so search and author definitions stay runtime-free.
  */
 
 import type { BlackholeBlock, BlackholeMessage } from './blackhole-summary.ts'
@@ -27,6 +25,7 @@ import {
   recallUtf8ByteLength,
 } from './recall-output.ts'
 import { recallQueryTerms, recallRegexFromQuery } from './recall-regex.ts'
+import { recallTranscriptSnippets } from './recall-snippets.ts'
 
 export type { RecallDrillDown, RecallFileMatch, RecallFileOperation } from './recall-files.ts'
 
@@ -42,6 +41,8 @@ export interface RecallEvent {
 export interface RecallSession {
   readonly events: readonly RecallEvent[]
   readonly deriveEventMessage: (event: unknown) => BlackholeMessage | null
+  readonly sessionId?: string
+  readonly lineageId?: string
   /** Optional host-provided active-lineage projection. */
   readonly lineageSeqs?: readonly number[]
 }
@@ -107,10 +108,6 @@ export interface RecallToolDefinition {
   readonly execute: (args: unknown, exec: unknown) => Promise<{ text: string }>
 }
 
-export interface RecallToolRegistry {
-  register: (definition: RecallToolDefinition) => (() => void) | void
-}
-
 export interface RecallToolContext {
   readonly session?: RecallSession
 }
@@ -120,6 +117,14 @@ const DEFAULT_RECENT = 25
 const USER_TEXT_PREVIEW_CHARS = 300
 const TOOL_RESULT_PREVIEW_CHARS = 200
 const TOOL_ARGS_PREVIEW_CHARS = 300
+/**
+ * The same arguments are allowed to be longer in a `#N` drill-down: the preview
+ * budget exists to keep listings scannable, while the drill-down already caps
+ * the whole message. At 300 a `#N` readback of a 2,000-character build script
+ * silently dropped the part that said what was built — 222 of 1,004 rows in the
+ * session sweep.
+ */
+const TOOL_ARGS_EXPANDED_CHARS = 2000
 const SEARCH_BLOCK_CHARS = 10_240
 /** Keep pathological `limit`/`expand` requests from building huge strings. */
 const MAX_RESULT_ENTRIES = 100
@@ -130,6 +135,48 @@ const FILE_CONTENT_KEYS = [
   'content', 'contents', 'edits', 'oldText', 'old_text', 'newText', 'new_text',
   'patch', 'diff', 'body', 'source',
 ] as const
+
+interface RecallIndexCache {
+  readonly identity: string
+  readonly entriesBySeq: Map<number, RecallEntry>
+  readonly eventBySeq: Map<number, RecallEvent>
+  entries: RecallEntry[]
+  latestSeq: number
+}
+
+const recallIndexCache = new WeakMap<object, RecallIndexCache>()
+/** Separate from searchText so transcript excerpts cannot reveal file bodies. */
+const transcriptCorpora = new WeakMap<RecallEntry, string>()
+const sessionRecallCaches = new Map<string, RecallIndexCache>()
+interface RankingIndex {
+  readonly tokensBySeq: Map<number, string[]>
+  readonly documentFrequency: Map<string, number>
+  readonly tokenCountBySeq: Map<number, number>
+  totalTokens: number
+}
+const rankingIndexes = new WeakMap<readonly RecallEntry[], Map<RecallMode, RankingIndex>>()
+const rankingShapeCache = new Map<string, RankingIndex>()
+const entryIds = new WeakMap<object, number>()
+let nextEntryId = 1
+
+const rankingShape = (entries: readonly RecallEntry[], mode: RecallMode): string => {
+  const ids = entries.map((entry) => {
+    let id = entryIds.get(entry)
+    if (id === undefined) {
+      id = nextEntryId++
+      entryIds.set(entry, id)
+    }
+    return id
+  })
+  return `${mode}:${ids.join(',')}`
+}
+
+const cacheIdentity = (session: RecallSession): string => {
+  const lineage = session.lineageId ?? (session.lineageSeqs === undefined
+    ? '*'
+    : [...session.lineageSeqs].sort((a, b) => a - b).join(','))
+  return `${session.sessionId ?? 'object'}|${lineage}`
+}
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -211,25 +258,17 @@ const searchArguments = (
   const projected = { ...args }
   let redacted = false
   if (mutationTool) {
-    for (const key of FILE_CONTENT_KEYS) {
-      if (projected[key] === undefined) continue
-      projected[key] = '[file content indexed separately]'
-      redacted = true
-    }
-  }
-  // Mutation tools occasionally use a provider-specific body key. Hide any
-  // unrecognised payload rather than leaking it into ordinary recall.
-  if (!redacted && mutationTool) {
+    // Always redact provider-specific payloads, including when a standard body
+    // key is also present. Only string paths are safe transcript metadata.
     const visibleKeys = new Set<string>(PATH_KEYS)
-    const conservative = { ...projected }
-    for (const [key, value] of Object.entries(conservative)) {
-      if (visibleKeys.has(key)) continue
-      if (typeof value === 'string' || Array.isArray(value) || typeof value === 'object') {
-        conservative[key] = '[file content indexed separately]'
+    for (const [key, value] of Object.entries(projected)) {
+      if (visibleKeys.has(key) && typeof value === 'string') continue
+      if (FILE_CONTENT_KEYS.includes(key as typeof FILE_CONTENT_KEYS[number]) ||
+          typeof value === 'string' || Array.isArray(value) || typeof value === 'object') {
+        projected[key] = '[file content indexed separately]'
         redacted = true
       }
     }
-    if (redacted) return JSON.stringify(conservative)
   }
   return redacted ? JSON.stringify(projected) : rendered
 }
@@ -240,23 +279,45 @@ const displayArguments = (
   path: string | undefined,
   seq: number,
   toolName: string,
+  limit: number = TOOL_ARGS_PREVIEW_CHARS,
 ): string => {
   const indexed = searchArguments(args, rendered, toolName)
   const redaction = '[file content indexed separately]'
   const visible = path === undefined
     ? indexed.replaceAll(redaction, '[file content omitted; no file path]')
     : indexed.replaceAll(redaction, `[file content omitted; use #${seq}:${path}]`)
-  return clipChars(visible, TOOL_ARGS_PREVIEW_CHARS)
+  return clipChars(visible, limit)
 }
 
 /** Build the lossless prose/result rendering only when #N/expand asks for it. */
 const renderExpandedMessage = (message: BlackholeMessage, seq: number): string => {
   const role = message.role === 'assistant' ? 'assistant' : 'user'
   const lines: string[] = []
+  const blocks = message.content ?? []
+  // Reserve the tool-call lines before filling prose. Blocks are rendered in
+  // order against one byte budget, so a long thinking block used to consume the
+  // whole allowance and the `* bash <command>` line after it never appeared:
+  // 225 of 1456 addresses in the session sweep resolved to a readback that no
+  // longer said what was run. The call lines are the operational half, so they
+  // get their bytes first and the prose takes what is left.
+  const callLines = new Map<number, string>()
+  let reserved = 0
+  blocks.forEach((block, index) => {
+    if (block.type !== 'tool-call') return
+    const name = typeof block.name === 'string' ? block.name : 'unknown'
+    const args = parseArgs(block.arguments)
+    const path = filePathFromBlock(block)
+    const argumentText = args === undefined ? asText(block.arguments) : JSON.stringify(args)
+    const visibleArguments = displayArguments(args, argumentText, path, seq, name, TOOL_ARGS_EXPANDED_CHARS)
+    const line = `* ${name}${visibleArguments ? ` ${visibleArguments}` : ''}`
+    callLines.set(index, line)
+    reserved += recallUtf8ByteLength(line) + 1
+  })
+  let proseBudget = Math.max(0, MAX_RECALL_OUTPUT_BYTES - Math.min(reserved, MAX_RECALL_OUTPUT_BYTES / 2))
   let remainingBytes = MAX_RECALL_OUTPUT_BYTES
-  const pushLine = (line: string): boolean => {
+  const pushLine = (line: string, limit = remainingBytes): boolean => {
     const separatorBytes = lines.length === 0 ? 0 : recallUtf8ByteLength('\n')
-    const available = Math.max(0, remainingBytes - separatorBytes)
+    const available = Math.max(0, Math.min(remainingBytes, limit) - separatorBytes)
     const visible = clipRecallUtf8(line, available)
     if (!visible) return false
     lines.push(visible)
@@ -264,20 +325,20 @@ const renderExpandedMessage = (message: BlackholeMessage, seq: number): string =
     return visible.length === line.length
   }
   pushLine(`[${role}]`)
-  for (const block of message.content ?? []) {
+  for (const [index, block] of blocks.entries()) {
     if (remainingBytes <= 0) break
     if (block.type === 'text' || block.type === 'reasoning') {
       const text = asText(block.text).trim()
-      if (text && !pushLine(text)) break
+      if (!text) continue
+      const before = remainingBytes
+      const complete = pushLine(text, proseBudget)
+      proseBudget = Math.max(0, proseBudget - (before - remainingBytes))
+      if (!complete && proseBudget <= 0) continue
       continue
     }
     if (block.type === 'tool-call') {
-      const name = typeof block.name === 'string' ? block.name : 'unknown'
-      const args = parseArgs(block.arguments)
-      const path = filePathFromBlock(block)
-      const argumentText = args === undefined ? asText(block.arguments) : JSON.stringify(args)
-      const visibleArguments = displayArguments(args, argumentText, path, seq, name)
-      if (!pushLine(`* ${name}${visibleArguments ? ` ${visibleArguments}` : ''}`)) break
+      const line = callLines.get(index)
+      if (line !== undefined) pushLine(line)
       continue
     }
     if (block.type === 'tool-result') {
@@ -297,6 +358,7 @@ const renderMessage = (message: BlackholeMessage, seq: number): {
   files: string[]
   fileOperations: RecallFileOperation[]
   searchText: string
+  transcriptText: string
   toolCallIds: string[]
 } => {
   const role = message.role === 'assistant' ? 'assistant' : 'user'
@@ -344,44 +406,115 @@ const renderMessage = (message: BlackholeMessage, seq: number): {
   searchLines.push(`(seq ${seq})`)
   const text = lines.join('\n')
   const fileOperations = extractRecallFileOperations(message)
+  const transcriptText = searchLines.join('\n')
   return {
     text,
     getExpandedText: () => renderExpandedMessage(message, seq),
     files: [...new Set([...files, ...fileOperations.map((operation) => operation.path)])],
     fileOperations,
-    searchText: `${searchLines.join('\n')}\n${recallFileSearchText(fileOperations)}`.trim(),
+    searchText: `${transcriptText}\n${recallFileSearchText(fileOperations)}`.trim(),
+    transcriptText,
     toolCallIds: [...new Set(toolCallIds)],
   }
 }
 
+function buildRecallEntry(session: RecallSession, event: RecallEvent): RecallEntry | undefined {
+  if (!Number.isSafeInteger(event.seq)) return undefined
+  const message = session.deriveEventMessage(event)
+  if (message === null) return undefined
+  const rendered = renderMessage(message, event.seq)
+  let expandedText: string | undefined
+  const entry: RecallEntry = {
+    seq: event.seq,
+    id: typeof message.id === 'string' ? message.id : `seq-${event.seq}`,
+    message,
+    text: rendered.text,
+    get expandedText() {
+      expandedText ??= rendered.getExpandedText()
+      return expandedText
+    },
+    files: rendered.files,
+    fileOperations: rendered.fileOperations,
+    searchText: rendered.searchText,
+    toolCallIds: rendered.toolCallIds,
+  }
+  Object.defineProperty(entry, 'expandedText', { enumerable: false })
+  transcriptCorpora.set(entry, rendered.transcriptText)
+  return entry
+}
+
 /** Build the durable searchable index from a DSH session. */
 export function indexRecallSession(session: RecallSession): RecallEntry[] {
-  return session.events.flatMap((event) => {
-    if (!Number.isSafeInteger(event.seq)) return []
-    const message = session.deriveEventMessage(event)
-    if (message === null) return []
-    const rendered = renderMessage(message, event.seq)
-    let expandedText: string | undefined
-    const entry: RecallEntry = {
-      seq: event.seq,
-      id: typeof message.id === 'string' ? message.id : `seq-${event.seq}`,
-      message,
-      text: rendered.text,
-      get expandedText() {
-        expandedText ??= rendered.getExpandedText()
-        return expandedText
-      },
-      files: rendered.files,
-      fileOperations: rendered.fileOperations,
-      searchText: rendered.searchText,
-      toolCallIds: rendered.toolCallIds,
+  const identity = cacheIdentity(session)
+  const objectKey = session as unknown as object
+  const previous = session.sessionId === undefined
+    ? recallIndexCache.get(objectKey)
+    : sessionRecallCaches.get(identity)
+  const events = session.events.filter((event) => Number.isSafeInteger(event.seq))
+  const latestSeq = events.reduce((latest, event) => Math.max(latest, event.seq), -1)
+  const currentBySeq = new Map(events.map((event) => [event.seq, event]))
+  const canAppend = previous !== undefined
+    && previous.identity === identity
+    && events.length >= previous.eventBySeq.size
+    && [...previous.eventBySeq.entries()].every(([seq, event]) => currentBySeq.get(seq) === event)
+
+  const buildEntry = (event: RecallEvent): RecallEntry | undefined => buildRecallEntry(session, event)
+
+  if (canAppend && previous !== undefined) {
+    // Preserve the ranking cache and entry identity when the durable log did not change.
+    if (events.length === previous.eventBySeq.size) return previous.entries
+    const oldEntries = previous.entries
+    const oldRanking = rankingIndexes.get(oldEntries)
+    const appended: RecallEntry[] = []
+    for (const event of events) {
+      if (previous.eventBySeq.has(event.seq)) continue
+      const entry = buildEntry(event)
+      if (entry !== undefined) {
+        previous.entriesBySeq.set(event.seq, entry)
+        appended.push(entry)
+      }
+      previous.eventBySeq.set(event.seq, event)
     }
-    // Keep bulk serialization of RecallResult.entries from materializing up
-    // to 100 full 50 KB expansions. Callers can still access the property
-    // directly when they explicitly need it.
-    Object.defineProperty(entry, 'expandedText', { enumerable: false })
-    return [entry]
-  })
+    previous.entries = [...previous.entriesBySeq.values()].sort((a, b) => a.seq - b.seq)
+    previous.latestSeq = latestSeq
+    if (oldRanking !== undefined) {
+      const next = new Map<RecallMode, RankingIndex>()
+      for (const [mode, index] of oldRanking) {
+        const copy: RankingIndex = {
+          tokensBySeq: new Map(index.tokensBySeq),
+          documentFrequency: new Map(index.documentFrequency),
+          tokenCountBySeq: new Map(index.tokenCountBySeq),
+          totalTokens: index.totalTokens,
+        }
+        for (const entry of appended) addRankingEntry(copy, entry, mode)
+        next.set(mode, copy)
+        rankingShapeCache.set(rankingShape(previous.entries, mode), copy)
+      }
+      rankingIndexes.set(previous.entries, next)
+    }
+    return previous.entries
+  }
+
+  const entriesBySeq = new Map<number, RecallEntry>()
+  const eventBySeq = new Map<number, RecallEvent>()
+  for (const event of events) {
+    const entry = buildEntry(event)
+    if (entry !== undefined) entriesBySeq.set(event.seq, entry)
+    eventBySeq.set(event.seq, event)
+  }
+  const cache: RecallIndexCache = {
+    identity,
+    entriesBySeq,
+    eventBySeq,
+    entries: [...entriesBySeq.values()].sort((a, b) => a.seq - b.seq),
+    latestSeq,
+  }
+  recallIndexCache.set(objectKey, cache)
+  if (session.sessionId !== undefined) {
+    sessionRecallCaches.set(identity, cache)
+    if (sessionRecallCaches.size > 64) sessionRecallCaches.delete(sessionRecallCaches.keys().next().value!)
+  }
+  return cache.entries
 }
 
 const normalizeQuery = (query: string | undefined): string => (query ?? '').trim()
@@ -395,6 +528,38 @@ const parseEntryReference = (query: string): number | undefined => {
 
 const termsOf = (query: string): string[] => recallQueryTerms(query).map((term) => term.toLocaleLowerCase())
 
+const corpusForMode = (entry: RecallEntry, mode: RecallMode): string => mode === 'file'
+  ? recallFileSearchText(entry.fileOperations)
+  : entry.searchText
+
+function addRankingEntry(index: RankingIndex, entry: RecallEntry, mode: RecallMode): void {
+  const tokens = termsOf(corpusForMode(entry, mode))
+  index.tokensBySeq.set(entry.seq, tokens)
+  index.tokenCountBySeq.set(entry.seq, tokens.length)
+  index.totalTokens += tokens.length
+  for (const term of new Set(tokens)) {
+    index.documentFrequency.set(term, (index.documentFrequency.get(term) ?? 0) + 1)
+  }
+}
+
+function rankingIndex(entries: readonly RecallEntry[], mode: RecallMode): RankingIndex {
+  const previous = rankingIndexes.get(entries)?.get(mode) ?? rankingShapeCache.get(rankingShape(entries, mode))
+  if (previous !== undefined) return previous
+  const index: RankingIndex = {
+    tokensBySeq: new Map(),
+    documentFrequency: new Map(),
+    tokenCountBySeq: new Map(),
+    totalTokens: 0,
+  }
+  for (const entry of entries) addRankingEntry(index, entry, mode)
+  const modes = rankingIndexes.get(entries) ?? new Map<RecallMode, RankingIndex>()
+  modes.set(mode, index)
+  rankingIndexes.set(entries, modes)
+  rankingShapeCache.set(rankingShape(entries, mode), index)
+  if (rankingShapeCache.size > 128) rankingShapeCache.delete(rankingShapeCache.keys().next().value!)
+  return index
+}
+
 /** Small BM25-like ranker with deterministic tie-breaking by durable seq. */
 export function rankRecallEntries(
   entries: readonly RecallEntry[],
@@ -404,9 +569,7 @@ export function rankRecallEntries(
   const normalized = normalizeQuery(query)
   if (!normalized) return [...entries]
   const regex = recallRegexFromQuery(normalized)
-  const corpusOf = (entry: RecallEntry): string => mode === 'file'
-    ? recallFileSearchText(entry.fileOperations)
-    : entry.searchText
+  const corpusOf = (entry: RecallEntry): string => corpusForMode(entry, mode)
   if (regex !== undefined) return entries.filter((entry) => {
     // `/.../g` and `/.../y` carry mutable lastIndex between test() calls.
     // Reset it so search results do not depend on entry ordering or prior use.
@@ -416,23 +579,22 @@ export function rankRecallEntries(
 
   const terms = [...new Set(termsOf(normalized))]
   if (terms.length === 0) return []
-  const documentFrequency = new Map<string, number>()
-  const tokenSets = entries.map((entry) => new Set(termsOf(corpusOf(entry))))
-  for (const tokenSet of tokenSets) for (const term of terms) if (tokenSet.has(term)) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1)
-  const averageLength = entries.length === 0 ? 1 : entries.reduce((sum, entry) => sum + termsOf(corpusOf(entry)).length, 0) / entries.length
-  const scored = entries.map((entry, index) => {
+  const index = rankingIndex(entries, mode)
+  const averageLength = entries.length === 0 ? 1 : index.totalTokens / entries.length
+  const scored = entries.map((entry, entryIndex) => {
     const corpus = corpusOf(entry)
-    const tokens = termsOf(corpus)
+    const tokens = index.tokensBySeq.get(entry.seq) ?? []
     const counts = new Map<string, number>()
     for (const token of tokens) counts.set(token, (counts.get(token) ?? 0) + 1)
     const score = terms.reduce((total, term) => {
       const frequency = counts.get(term) ?? 0
       if (frequency === 0) return total
-      const idf = Math.log(1 + (entries.length - (documentFrequency.get(term) ?? 0) + 0.5) / ((documentFrequency.get(term) ?? 0) + 0.5))
-      const lengthNorm = 1 + 0.75 * (tokens.length / Math.max(1, averageLength) - 1)
+      const df = index.documentFrequency.get(term) ?? 0
+      const idf = Math.log(1 + (entries.length - df + 0.5) / (df + 0.5))
+      const lengthNorm = 1 + 0.75 * ((index.tokenCountBySeq.get(entry.seq) ?? tokens.length) / Math.max(1, averageLength) - 1)
       return total + idf * ((frequency * 2.2) / (frequency + 1.2 * lengthNorm))
     }, 0) + (corpus.toLocaleLowerCase().includes(normalized.toLocaleLowerCase()) ? 1 : 0)
-    return { entry, score, index }
+    return { entry, score, index: entryIndex }
   })
   return scored.filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index).map((item) => item.entry)
 }
@@ -500,6 +662,39 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
   const query = normalizeQuery(params.query)
   if (isOmMemoryId(query)) {
     return { text: OM_RECALL_TODO, entries: [], total: 0, page: 1, totalPages: 1 }
+  }
+  if (mode !== 'touched') {
+    const exactSeq = parseEntryReference(query)
+    const directDrillDown = parseRecallDrillDown(query)
+    if (directDrillDown === undefined && /^#\d+:/u.test(query)) {
+      return {
+        text: 'Invalid recall drill-down syntax. Use #N:path, #N:path:full, #N:path:offset, or #N:path:offset:limit.',
+        entries: [],
+        total: 0,
+        page: 1,
+        totalPages: 1,
+      }
+    }
+    const directSeq = exactSeq ?? directDrillDown?.seq
+    if (directSeq !== undefined) {
+      if (params.scope !== 'all' && session.lineageSeqs !== undefined && !session.lineageSeqs.includes(directSeq)) {
+        return { text: `Cannot expand indices outside the selected scope: ${directSeq}. Use scope:'all' to reach other branches.`, entries: [], total: 0, page: 1, totalPages: 1 }
+      }
+      const event = session.events.find((candidate) => candidate.seq === directSeq)
+      const entry = event === undefined ? undefined : buildRecallEntry(session, event)
+      if (entry === undefined) {
+        return { text: `No source event found for seq ${directSeq}.`, entries: [], total: 0, page: 1, totalPages: 1 }
+      }
+      return {
+        text: exactSeq !== undefined
+          ? capRecallOutput(`#${entry.seq}\n${entry.expandedText}`)
+          : renderRecallFileDrillDown(entry.seq, entry.fileOperations, directDrillDown!),
+        entries: [entry],
+        total: 1,
+        page: 1,
+        totalPages: 1,
+      }
+    }
   }
   const allEntries = indexRecallSession(session)
   const allowedSeqs = params.scope === 'all' || session.lineageSeqs === undefined
@@ -617,7 +812,13 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
     const omitted = entry.fileMatches.length - visibleMatches.length
     return `\n[file matches]\n${visibleMatches.map((match) => `- ${match.path} (${match.tool}, ${match.lineCount} matching lines)${match.snippet === undefined ? '' : `\n  ${match.snippet}`}`).join('\n')}${omitted > 0 ? `\n- ... ${omitted} more file matches omitted; narrow the query.` : ''}`
   }
-  const text = capRecallOutput(`${header}\n\n${decorated.map((entry) => `#${entry.seq}\n${expandedSeqs.has(entry.seq) ? entry.expandedText : entry.text}${fileNotes(entry)}`).join('\n\n') || 'No matching session entries.'}${nextPage}${expansionNotice}${resultNotice}`)
+  const transcriptNotes = (entry: RecallEntry): string => {
+    if (!query || mode === 'file' || expandedSeqs.has(entry.seq)) return ''
+    const transcript = transcriptCorpora.get(entry)
+    const snippets = transcript === undefined ? [] : recallTranscriptSnippets(transcript, entry.text, query)
+    return snippets.length === 0 ? '' : `\n[transcript matches; partial excerpts, use #${entry.seq} or expand for full context]\n${snippets.join('\n[…]\n')}`
+  }
+  const text = capRecallOutput(`${header}\n\n${decorated.map((entry) => `#${entry.seq}\n${expandedSeqs.has(entry.seq) ? entry.expandedText : entry.text}${transcriptNotes(entry)}${fileNotes(entry)}`).join('\n\n') || 'No matching session entries.'}${nextPage}${expansionNotice}${resultNotice}`)
   return { text, entries: decorated, total: merged.length, page, totalPages }
 }
 
@@ -628,7 +829,7 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
  * by `recallQueryFromUnknown()`'s clamps instead.
  */
 const recallParameters: Record<string, unknown> = {
-  query: { type: 'string', description: 'Text/regex search; #N expands an entry; #N:path drills file content with :full or :offset:limit. 12-char OM ids are TODO.' },
+  query: { type: 'string', description: 'Plain keyword search; punctuation does not select regex. Use /pattern/i for regex. Search pages contain partial excerpts: #N or expand restores full context. #N:path drills file content with :full or :offset:limit. 12-char OM ids are TODO.' },
   expand: { type: 'array', items: { type: 'integer' }, description: 'Durable seq numbers to expand.' },
   page: { type: 'integer', description: '1-based result page.' },
   offset: { type: 'integer', description: 'Zero-based result offset.' },
@@ -720,13 +921,8 @@ export function adaptRecallSession(session: unknown): RecallSession | undefined 
   return {
     events: readSessionEvents(candidate) as readonly RecallEvent[],
     deriveEventMessage: (event) => deriveSessionMessage(candidate, event) as BlackholeMessage | null,
+    ...(typeof (candidate as unknown as { id?: unknown }).id === 'string'
+      ? { sessionId: (candidate as unknown as { id: string }).id }
+      : {}),
   }
-}
-
-/** Register recall into a host dsh-tools registry. */
-export function registerRecallTool(
-  registry: RecallToolRegistry,
-  getSession: (exec: unknown) => RecallSession | undefined,
-): (() => void) | void {
-  return registry.register(createRecallTool(getSession))
 }
