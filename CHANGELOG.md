@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-10-19
+
+- **The `preset-standard` copy no longer carries `toolFilter`.** The bundle patch
+  restates that preset's whole `config.plugins` list (patches replace config
+  wholesale), so it also froze the `toolFilter.deny: [schedule_*]` rows that the
+  `0.2.1-alpha.2` baseline had on `tool-subagent` / `tool-subagent-fork`. Current
+  `@deepseek-ai/dsh-tool-subagent` (0.2.1-rc.2) rejects `persona` and `toolFilter`
+  in `apply()` with `Object.hasOwn`, which made the whole preset invalid
+  (`agent-preset/invalid`) and broke new-session creation as soon as `standard`
+  became the selected default. Re-aligned against `dsh-web-app@0.2.1-rc.2`
+  `presets/standard.patch.yml`; restricting a child's tool surface is now an
+  Agent Preset choice (`agentPreset`), not a filter row.
 
 - **Recall queries are explicit and evidence-bearing.** Only `/pattern/flags`
   enables regex; ordinary model names, paths and prose use keyword search.
