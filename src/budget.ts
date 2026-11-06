@@ -14,6 +14,13 @@ export interface BudgetCandidate {
   readonly sourceSeqs: readonly number[]
   readonly coverage: readonly string[]
   readonly pool?: string
+  /**
+   * A mandatory candidate that only exists as a fallback route: if any of these
+   * candidates is selected anyway, this one is redundant and yields its cost.
+   * A standalone `* result M` pointer is covered by the call row carrying
+   * `-> result M`.
+   */
+  readonly coveredBy?: readonly string[]
 }
 
 export interface BudgetPlan {
@@ -27,6 +34,8 @@ export interface BudgetPlan {
 
 export interface BudgetSelectionOptions {
   readonly omissionFor?: (omitted: readonly BudgetCandidate[]) => BudgetCandidate | undefined
+  /** Ask `omissionFor` even when nothing was omitted (it may carry older spans). */
+  readonly omissionAlways?: boolean
   readonly poolLimits?: Readonly<Record<string, number>>
 }
 
@@ -45,11 +54,39 @@ const latestSeq = (candidate: BudgetCandidate): number =>
 /**
  * Select candidates once, including their dependency closure. Ties are stable
  * across runs and independent of map insertion order.
+ *
+ * Mandatory fallback routes (`coveredBy`) are settled in a second pass: when
+ * the first pass selected a covering candidate anyway, the route is dropped
+ * and the coverer is pinned instead, so the freed cost goes to optional
+ * content. The pinned set was already affordable in the first pass.
  */
 export function selectBudget(
   candidates: readonly BudgetCandidate[],
   limit: number,
   options: BudgetSelectionOptions = {},
+): BudgetPlan {
+  const first = selectOnce(candidates, limit, options)
+  const selectedIds = new Set(first.selected.map((candidate) => candidate.id))
+  const redundant = new Set<string>()
+  const pinned = new Set<string>()
+  for (const candidate of candidates) {
+    if (!candidate.mandatory || candidate.coveredBy === undefined) continue
+    const coverer = candidate.coveredBy.find((id) => id !== candidate.id && selectedIds.has(id))
+    if (coverer === undefined) continue
+    redundant.add(candidate.id)
+    pinned.add(coverer)
+  }
+  if (redundant.size === 0) return first
+  const second = candidates
+    .filter((candidate) => !redundant.has(candidate.id))
+    .map((candidate) => pinned.has(candidate.id) && !candidate.mandatory ? { ...candidate, mandatory: true } : candidate)
+  return selectOnce(second, limit, options)
+}
+
+function selectOnce(
+  candidates: readonly BudgetCandidate[],
+  limit: number,
+  options: BudgetSelectionOptions,
 ): BudgetPlan {
   const boundedLimit = Math.max(0, Math.floor(limit))
   const byId = new Map<string, BudgetCandidate>()
@@ -129,7 +166,7 @@ export function selectBudget(
 
   let omitted = candidates.filter((candidate) => !chosen.has(candidate.id))
   let omission: BudgetCandidate | undefined
-  if (omitted.length > 0 && options.omissionFor !== undefined) {
+  if ((omitted.length > 0 || options.omissionAlways === true) && options.omissionFor !== undefined) {
     omission = options.omissionFor(omitted)
     while (omission !== undefined && used + omission.cost > boundedLimit && optionalRoots.size > 0) {
       // Yield the lowest-ranked accepted root first. Dependencies are kept only

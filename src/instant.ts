@@ -1182,6 +1182,18 @@ export function compileInstantRegion(
   // text/reasoning rows; the newest content always survives. A note entry
   // records what was elided (with the seq range) so the loss stays explicit.
   const originalEntries = [...entries]
+  // A standalone `* result M` row is only a fallback route; a surviving call
+  // row that already says `-> result M` makes it redundant.
+  const carriersByResult = new Map<number, string[]>()
+  originalEntries.forEach((entry, index) => {
+    if (entry.kind === 'pointer') return
+    for (const match of entry.text.matchAll(/-> result (\d+)/g)) {
+      const resultSeq = Number(match[1])
+      const ids = carriersByResult.get(resultSeq) ?? []
+      ids.push(`instant:${index}:${entry.seq}:${entry.kind}`)
+      carriersByResult.set(resultSeq, ids)
+    }
+  })
   const candidates = originalEntries.map((entry, index) => ({
     id: `instant:${index}:${entry.seq}:${entry.kind}`,
     kind: entry.kind === 'pointer' ? 'pointer' as const : 'history' as const,
@@ -1193,6 +1205,7 @@ export function compileInstantRegion(
     dependsOn: [],
     sourceSeqs: entry.seq >= 0 ? [entry.seq] : [],
     coverage: [entry.kind],
+    ...(entry.kind === 'pointer' ? { coveredBy: carriersByResult.get(entry.seq) ?? [] } : {}),
   }))
   const plan = selectBudget(candidates, maxTokens, {
     omissionFor: (omitted) => {

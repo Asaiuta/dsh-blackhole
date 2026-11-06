@@ -664,6 +664,11 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     const nodes = allNodes.filter((node) => !isCheckpointSource(node.message.source))
     const seqs = nodes.map((node) => node.seq)
     const shadowedTokens = estimateMessagesTokens(nodes.map((node) => node.message))
+    // The superseded checkpoint is part of the replaced region and its content
+    // is carried into the new one, so shrinkage is judged against the whole
+    // region (as the ledger and index branches do). Measuring only the fresh
+    // nodes rejects a small region compacted right after a large one.
+    const regionTokens = estimateMessagesTokens(allNodes.map((node) => node.message))
     const cap = Math.min(
       this.checkpointCap,
       Math.max(this.compileMaxTokens, Math.floor(shadowedTokens * this.checkpointScale)),
@@ -685,10 +690,10 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     // checkpoint preamble + tags, so reserve a margin. If the compiler cannot
     // shrink the region, fail fast instead of aborting the whole compaction.
     const estimated = estimateMessagesTokens([{ content: [{ type: 'text', text }] } as RawMessage]) + 64
-    if (estimated >= shadowedTokens && compiled.stats.tokens > 0) {
+    if (estimated >= regionTokens && compiled.stats.tokens > 0) {
       throw new Error(
         `instant checkpoint does not shrink the shadowed region ` +
-        `(${estimated} >= ${shadowedTokens} tokens)`,
+        `(${estimated} >= ${regionTokens} tokens)`,
       )
     }
     if (compiled.capped) {

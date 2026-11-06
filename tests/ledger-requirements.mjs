@@ -164,4 +164,32 @@ assert.equal(
   assert.equal(revoked[0].kind, 'revocation', 'a revocation is not flattened into a goal')
 }
 
+// English rule words match whole words only. As substrings, `only` matched
+// `commonly`, `never` matched `nevertheless` and `do not` matched `do nothing`,
+// so an ordinary sentence became a pinned constraint.
+{
+  const kinds = (text) => parseRequirementText(text, 1).map((item) => item.kind)
+  for (const text of [
+    'Check the logs. The test commonly fails on Windows.',
+    'Ship the fix. Nevertheless the docs lag behind.',
+    'Look at the trace. Do nothing until CI is green.',
+    'Read the diff. The mustache template renders twice.',
+  ]) {
+    assert.ok(!kinds(text).includes('constraint'), `no rule word inside another word: ${text} → ${kinds(text)}`)
+  }
+  for (const text of [
+    'Run the build. Only touch src/.',
+    "Fix it. Don't change the public API.",
+    'Fix it. Don’t change the public API.',
+    'Fix it. Avoid adding dependencies.',
+    'Fix it. NEVER force-push.',
+    '修一下。不要改公共接口。',
+  ]) {
+    assert.ok(kinds(text).includes('constraint'), `a real rule word still counts: ${text} → ${kinds(text)}`)
+  }
+  // `rather` only decides preference vs constraint once a rule word matched.
+  assert.ok(kinds("Please use pnpm, I'd rather not mix lockfiles.").includes('preference'), 'rather marks a preference')
+  assert.deepEqual(kinds('Please use pnpm for the ratherite build.'), ['constraint'], 'but not inside another word')
+}
+
 console.log('ledger-requirements: PASS')

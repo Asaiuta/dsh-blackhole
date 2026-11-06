@@ -79,11 +79,11 @@ const FORMAT_HINTS: Record<CheckpointFormat, string> = {
   index: '优先保留工具结果地址与诊断，细节通过 recall 回读。',
 }
 
-/** What the failure path does, in the same plain terms. */
+/** Who writes the checkpoint. `llm` is the official one-shot summarizer. */
 const CHAIN_LABELS: Record<CompactionFallbackMode, string> = {
-  instant: '仅本地',
+  instant: '本地编译',
   'instant-then-llm': '本地优先',
-  llm: '仅模型',
+  llm: '原生摘要',
 }
 
 const FORMAT_OPTIONS = (Object.keys(FORMAT_LABELS) as CheckpointFormat[])
@@ -288,9 +288,13 @@ export function BlackholeSettingsPage() {
           <p className="dsh-bh-hint">{FORMAT_HINTS[state.format]}</p>
         </div>
 
+        {/* ledger / index return before the backend chain and the remote gate,
+            so both controls are meaningless for them and are not rendered. */}
+        {state.format !== 'blackhole' ? null : (
+          <>
         <div className="dsh-bh-field">
           <div className="dsh-bh-fieldHead">
-            <span className="dsh-bh-label">远端失败时</span>
+            <span className="dsh-bh-label">压缩后端</span>
             {chainOverridden ? <span className="dsh-bh-badge">已覆盖</span> : null}
             {chainOverridden
               ? (
@@ -305,11 +309,11 @@ export function BlackholeSettingsPage() {
               )
               : null}
           </div>
-          <p className="dsh-bh-hint">远端压缩没成功时，改用哪种方式补齐这段上下文。</p>
+          <p className="dsh-bh-hint">谁来写这份摘要。</p>
           <div className="dsh-bh-controls">
             <SegmentedControl
               id="dsh-bh-chain"
-              label="远端失败时"
+              label="压缩后端"
               value={state.fallbackMode}
               options={CHAIN_OPTIONS}
               disabled={busy}
@@ -334,6 +338,8 @@ export function BlackholeSettingsPage() {
             <span className="dsh-bh-mono">{state.endpoints}</span>
           </div>
         </div>
+          </>
+        )}
       </section>
 
       <section className="dsh-bh-card">

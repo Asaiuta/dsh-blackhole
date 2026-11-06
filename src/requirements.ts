@@ -13,11 +13,26 @@ export interface Requirement {
   readonly evidence: readonly number[]
 }
 
-const RULE_WORDS = [
+/**
+ * Han words match as substrings: Han text has no word edges (`\b` never fires
+ * between two Han characters). English words need ASCII letter edges, or
+ * `only` matches `commonly`, `never` matches `nevertheless` and `do not`
+ * matches `do nothing` — each of which turned an ordinary sentence into a
+ * pinned constraint.
+ */
+export const ruleWordPattern = (han: readonly string[], english: readonly string[], flags = 'iu'): RegExp =>
+  new RegExp(`${han.join('|')}|(?<![a-z])(?:${english.join('|')})(?![a-z])`, flags)
+
+const RULE_WORDS_EN = [
+  "don[’']t", 'do not', 'never', 'must', 'only', 'avoid(?:s|ing)?', 'always',
+  'prefer(?:s|red|ably|ences?)?', 'please use',
+]
+const RULE_WORD_RE = ruleWordPattern([
   '不要', '禁止', '不得', '不许', '不能', '不用', '不必', '必须', '只能', '只允许', '仅允许',
   '先别', '保持', '用中文', '不改',
-  "don't", 'do not', 'never', 'must', 'only', 'avoid', 'always', 'prefer', 'please use',
-]
+], RULE_WORDS_EN)
+/** A rule that states a taste rather than a prohibition. */
+export const PREFERENCE_WORD_RE = ruleWordPattern(['偏好', '更喜欢'], ['prefer(?:s|red|ably|ences?)?', 'rather'])
 /**
  * Revocation phrasing. `允许` is only a revocation when it *lifts* a restriction —
  * "现在允许改公共接口了". "只允许调用 free 模型" is the opposite: a hard constraint,
@@ -27,7 +42,10 @@ const RULE_WORDS = [
 const REVOCATION_RE = /撤销|改为|现在可以|不再要求|(?<![只仅])允许|取消|解除|可以改|不必再/i
 const SENTENCE_RE = /[^。！？；!？?\n]+[。！？；!?]?/gu
 const REQUIREMENT_PREFIX_RE = /^(?:用户要求(?:是)?|要求|约束|限制)[:：]?\s*/u
-const STRIP_MARKERS_RE = /不要|禁止|不得|不许|不能|不用|不必|必须|只能|先别|保持|用中文|不改|撤销|改为|现在可以|不再要求|允许|取消|解除|please use|do not|don't|never|must|only|avoid|always|prefer/giu
+const STRIP_MARKERS_RE = ruleWordPattern([
+  '不要', '禁止', '不得', '不许', '不能', '不用', '不必', '必须', '只能', '先别', '保持', '用中文', '不改',
+  '撤销', '改为', '现在可以', '不再要求', '允许', '取消', '解除',
+], RULE_WORDS_EN, 'giu')
 
 const clean = (text: string): string => text.replace(/\s+/gu, ' ').trim()
 const normalized = (text: string): string => clean(text)
@@ -38,10 +56,7 @@ const normalized = (text: string): string => clean(text)
 const idFor = (kind: RequirementKind, sourceSeq: number, text: string): string =>
   `${kind}:${sourceSeq}:${normalized(text)}`
 
-const containsRuleWord = (text: string): boolean => {
-  const lower = text.toLocaleLowerCase()
-  return RULE_WORDS.some((word) => lower.includes(word.toLocaleLowerCase()))
-}
+const containsRuleWord = (text: string): boolean => RULE_WORD_RE.test(text)
 
 /**
  * A numbered sentence is a requirement by construction: the user took the
@@ -102,7 +117,7 @@ export function parseRequirementText(text: string, sourceSeq = -1): Requirement[
     if (REVOCATION_RE.test(value)) {
       result.push(makeRequirement('revocation', value, sourceSeq))
     } else if (containsRuleWord(value)) {
-      const preference = /偏好|更喜欢|prefer|rather/i.test(value)
+      const preference = PREFERENCE_WORD_RE.test(value)
       result.push(makeRequirement(preference ? 'preference' : 'constraint', value, sourceSeq))
     } else if (index === 0) {
       result.push(makeRequirement('goal', value, sourceSeq))
@@ -120,7 +135,7 @@ export function parseRequirementText(text: string, sourceSeq = -1): Requirement[
   // A revocation still goes the long way: `collectRequirements` filters that
   // kind out, so folding one into a whole-message goal would drop it.
   if (dropped > 0 && whole.length > 0 && whole.length <= WHOLE_MESSAGE_CHARS && !REVOCATION_RE.test(whole)) {
-    const kind: RequirementKind = /偏好|更喜欢|prefer|rather/i.test(whole)
+    const kind: RequirementKind = PREFERENCE_WORD_RE.test(whole)
       ? 'preference'
       : containsRuleWord(whole) ? 'constraint' : 'goal'
     return [makeRequirement(kind, whole, sourceSeq)]

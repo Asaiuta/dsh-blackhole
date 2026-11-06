@@ -19,12 +19,30 @@
 #
 # 规范依据：patch 带 id 且无 insert 时，**config 整体替换、不做深合并**，
 # 所以 [2] 必须完整重述官方 plugins 列表。
-# 基线：@deepseek-ai/dsh-web-app@0.2.1-alpha.2 / presets/standard.patch.yml
-#   —— 2026-10-16 已按该基线重新对齐：新增 time-context / tool-schedule 行；
-#      同步 plan-mode 文案与 tool-subagent(-fork) 的 toolFilter；删除基线已移除的
-#      tool-subagent-codex / tool-subagent-claude-code / tool-ralph 行，
-#      以及新版 dsh-tool-subagent 已不存在的 backgroundMode 字段。
-#      web-app 升级后若该列表再变动，按同规则重新对齐（其余行不动，只同步新增/删除项）。
+# 基线：@deepseek-ai/dsh-web-app@0.2.2-rc.1 / presets/standard.patch.yml
+#   —— 2026-10-16 按 0.2.1-alpha.2 重新对齐：新增 time-context / tool-schedule 行；
+#      删除基线已移除的 tool-subagent-codex / tool-subagent-claude-code /
+#      tool-ralph 行，以及 dsh-tool-subagent 已不存在的 backgroundMode 字段。
+#   —— 2026-10-24 按 0.2.1-rc.2 重新对齐：**删除 tool-subagent(-fork) 的
+#      toolFilter**。新版 @deepseek-ai/dsh-tool-subagent 在 apply() 里用
+#      Object.hasOwn 硬拒 persona / toolFilter（报 "toolFilter is no longer
+#      supported ... select it with agentPreset"），本副本留着它会让整个
+#      preset-standard 判 invalid ⇒ 新建会话直接失败（agent-preset/invalid）。
+#      现在「子代理看不到 schedule_* 工具」要改成给子代理指定一个不含
+#      tool-schedule 的 Agent Preset，不再用 toolFilter。
+#   —— 2026-11-05 按 0.2.2-rc.1 重新对齐（本次事故）：0.2.2 把 list_agents 并进
+#      dsh-tool-subagent-control 主入口，exports 里已无 list_agents 子路径；
+#      本副本残留的那行导入即抛
+#      ERR_PACKAGE_PATH_NOT_EXPORTED ⇒ 整行 never started ⇒ preset.broken ⇒
+#      前端模式下拉（只渲染 healthy 预设）显示「标准模式加载失败」。
+#      同批对齐的其余字段：tool-fs.applyPatch=false；tool-subagent 的
+#      modelSelectionSettings 已改成 modelSelection + modelDiscovery；
+#      tool-plugin-manager 的 disabled 改为官方的 profileContext 表达式；
+#      补回 tool-plugin-market(disabled: true)。
+#      提醒：patch 带 id 且无 insert 时 config 是**整体替换**，官方每次升级都
+#      必须按同规则重新对齐。不要靠肉眼 —— 跑 `pnpm run check:preset`
+#      （scripts/check-preset-baseline.mjs）：它从当前安装的 app.asar 抽官方
+#      standard.patch.yml，逐行比对并验证每个 name 的 exports 可解析。
 # 在不存在 preset-standard 行的 profile 上，[2] 只会产生一条 "not found" 警告后被跳过，
 # 不会导致加载失败。
 
@@ -77,6 +95,9 @@
         disabled: !!js process.platform !== 'win32'
       - id: tool-fs
         name: '@deepseek-ai/dsh-tool-fs'
+        config:
+          # 与官方基线一致：去掉 edit 旁边的 apply_patch 工具。
+          applyPatch: false
       - id: tool-fs-search
         name: '@deepseek-ai/dsh-tool-fs-search'
         config:
@@ -167,31 +188,18 @@
         config:
           - id: tool-subagent-control
             name: '@deepseek-ai/dsh-tool-subagent-control'
-          - id: tool-subagent-list-agents
-            name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
           - id: tool-subagent
             name: '@deepseek-ai/dsh-tool-subagent'
             config:
               provider: spawn
               toolName: subagent
-              modelSelectionSettings: true
-              toolFilter:
-                deny:
-                  - schedule_create
-                  - schedule_delete
-                  - schedule_list
-                  - schedule_update
+              modelSelection: true
+              modelDiscovery: true
           - id: tool-subagent-fork
             name: '@deepseek-ai/dsh-tool-subagent'
             config:
               provider: fork
               toolName: subagent_fork
-              toolFilter:
-                deny:
-                  - schedule_create
-                  - schedule_delete
-                  - schedule_list
-                  - schedule_update
           - id: workflow-ptc
             name: '@deepseek-ai/dsh-workflow-ptc'
             config:
@@ -213,4 +221,7 @@
         name: '@deepseek-ai/dsh-tool-present'
       - id: tool-plugin-manager
         name: '@deepseek-ai/dsh-plugin-manager/tools'
+        disabled: !!js "!ctx.get('profileContext')"
+      - id: tool-plugin-market
+        name: '@deepseek-ai/dsh-plugin-market/tools'
         disabled: true

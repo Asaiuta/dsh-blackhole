@@ -12,6 +12,13 @@ export interface BudgetCandidate {
     readonly sourceSeqs: readonly number[];
     readonly coverage: readonly string[];
     readonly pool?: string;
+    /**
+     * A mandatory candidate that only exists as a fallback route: if any of these
+     * candidates is selected anyway, this one is redundant and yields its cost.
+     * A standalone `* result M` pointer is covered by the call row carrying
+     * `-> result M`.
+     */
+    readonly coveredBy?: readonly string[];
 }
 export interface BudgetPlan {
     readonly limit: number;
@@ -23,6 +30,8 @@ export interface BudgetPlan {
 }
 export interface BudgetSelectionOptions {
     readonly omissionFor?: (omitted: readonly BudgetCandidate[]) => BudgetCandidate | undefined;
+    /** Ask `omissionFor` even when nothing was omitted (it may carry older spans). */
+    readonly omissionAlways?: boolean;
     readonly poolLimits?: Readonly<Record<string, number>>;
 }
 export declare class BudgetSelectionError extends Error {
@@ -34,5 +43,10 @@ export declare class BudgetSelectionError extends Error {
 /**
  * Select candidates once, including their dependency closure. Ties are stable
  * across runs and independent of map insertion order.
+ *
+ * Mandatory fallback routes (`coveredBy`) are settled in a second pass: when
+ * the first pass selected a covering candidate anyway, the route is dropped
+ * and the coverer is pinned instead, so the freed cost goes to optional
+ * content. The pinned set was already affordable in the first pass.
  */
 export declare function selectBudget(candidates: readonly BudgetCandidate[], limit: number, options?: BudgetSelectionOptions): BudgetPlan;

@@ -7,7 +7,10 @@
 
 import {
   SUMMARY_SECTION_TITLES, mergeSummaryAst, parseSummaryAst, renderSummaryAst, summaryHistoryFromEntries,
+  withSectionItems,
 } from './checkpoint-ast.ts'
+import { collectRequirementStates, foldRequirements, PREFERENCE_WORD_RE } from './requirements.ts'
+import type { Requirement } from './requirements.ts'
 
 export interface BlackholeBlock {
   readonly type?: string
@@ -89,8 +92,13 @@ const TASK_RE =
 const SCOPE_CHANGE_RE =
   /\b(instead|actually|change of plan|forget that|new task|switch to|now I want|pivot|let'?s do|stop .* and)\b/i
 
-const PREFERENCE_RE =
-  /\b(prefer|please use|always|never|do not|don't|avoid|要求|必须|不要|偏好|优先)\b/i
+// Han text has no `\b` word boundaries, so the Chinese vocabulary is matched
+// as plain substrings rather than folded into the English patterns above.
+const BLOCKER_ZH_RE = /失败|报错|出错|无法|崩溃|卡住|阻塞|没修好|还是不行|仍然不行|不起作用|不生效/u
+const TASK_ZH_RE = /修复|实现|添加|新增|创建|重构|调试|排查|更新|删除|迁移|部署|测试|编写|优化|改成|改为/u
+const SCOPE_CHANGE_ZH_RE = /换成|改成|改为|新任务|算了|先别管|不做了|现在要|接下来/u
+
+const isBlocker = (line: string): boolean => BLOCKER_RE.test(line) || BLOCKER_ZH_RE.test(line)
 
 const PATH_KEYS = ['path', 'file_path', 'filePath', 'file', 'filename', 'target'] as const
 const READ_TOOLS = new Set(['read', 'read_file', 'Read', 'View', 'cat', 'glob', 'grep'])
@@ -265,7 +273,8 @@ const extractGoals = (blocks: readonly NormalizedBlackholeBlock[]): string[] => 
       .map((line) => line.replace(/^\s*[-*+\d.]+\s+/, '').trim())
     if (candidates.length === 0) continue
     if (goals.length === 0) goals.push(...candidates.slice(0, 6).map((line) => clip(line, 120)))
-    if (SCOPE_CHANGE_RE.test(block.text) || TASK_RE.test(block.text.slice(0, 220))) {
+    const head = block.text.slice(0, 220)
+    if (SCOPE_CHANGE_RE.test(block.text) || SCOPE_CHANGE_ZH_RE.test(head) || TASK_RE.test(head) || TASK_ZH_RE.test(head)) {
       latestScope = candidates.slice(0, 3).map((line) => clip(line, 180))
       latestScopeSeq = block.seq
     }
@@ -321,7 +330,7 @@ const extractOutstanding = (blocks: readonly NormalizedBlackholeBlock[]): string
     }
     if (block.kind !== 'assistant' && block.kind !== 'user') continue
     for (const line of linesOf(block.text)) {
-      if (!BLOCKER_RE.test(line) || line.length < 15) continue
+      if (!isBlocker(line) || line.length < (/\p{Script=Han}/u.test(line) ? 5 : 15)) continue
       const item = `${block.kind === 'user' ? '[user] ' : ''}${clip(line, 150)}${seqLabel(block.seq)}`
       if (!items.includes(item)) items.push(item)
       break
@@ -330,16 +339,56 @@ const extractOutstanding = (blocks: readonly NormalizedBlackholeBlock[]): string
   return items.slice(0, 5)
 }
 
-const extractPreferences = (blocks: readonly NormalizedBlackholeBlock[]): string[] => {
-  const preferences: string[] = []
-  for (const block of blocks) {
-    if (block.kind !== 'user') continue
-    for (const line of linesOf(block.text)) {
-      if (!PREFERENCE_RE.test(line) || line.length < 12) continue
-      preferences.push(clip(line.replace(/^[-*]\s+/, ''), 180))
-    }
+const SEQ_SUFFIX_RE = /\s*\(seq (\d+)\)$/u
+
+/**
+ * User Preferences as a folded requirement state rather than a regex scrape.
+ *
+ * The old `\b(…|必须|不要|…)\b` pattern never matched Han text (there is no
+ * word boundary between two Han characters), so Chinese constraints only
+ * survived as ordinary history and were evicted after a few rounds. Carried
+ * items are folded together with the fresh ones, so an identical constraint
+ * repeated every round collapses to its newest seq and a later revocation
+ * (`现在可以改测试了`) closes a constraint recorded by an earlier checkpoint.
+ */
+const foldPreferences = (
+  carried: readonly string[],
+  messages: readonly BlackholeMessage[],
+  seqs: readonly number[],
+  noisePatterns: readonly RegExp[],
+): string[] => {
+  const prior: Requirement[] = carried.map((value) => {
+    const sourceSeq = Number(SEQ_SUFFIX_RE.exec(value)?.[1] ?? -1)
+    const text = value.replace(SEQ_SUFFIX_RE, '')
+    const kind = PREFERENCE_WORD_RE.test(text) ? 'preference' : 'constraint'
+    return { id: `carried:${kind}:${text}`, kind, text, sourceSeq, status: 'active', evidence: [] }
+  })
+  const patterns = noisePatterns.length > 0 ? noisePatterns : [DEFAULT_NOISE_XML]
+  const fresh = collectRequirementStates(messages.map((message, index) => ({
+    seq: seqs[index] ?? -1,
+    message: {
+      role: message.role,
+      source: message.source as { kind?: string; form?: string } | undefined,
+      content: (message.content ?? []).map((block) => {
+        if (block.type !== 'text') return { type: block.type }
+        let text = asText(block.text)
+        for (const pattern of patterns) text = text.replace(pattern, '')
+        return { type: 'text', text }
+      }),
+    },
+  })))
+  const active = foldRequirements([...prior, ...fresh])
+    .filter((requirement) => requirement.status === 'active'
+      && (requirement.kind === 'constraint' || requirement.kind === 'preference'))
+  const latest = new Map<string, Requirement>()
+  for (const requirement of active) {
+    const key = requirement.text.replace(/\s+/gu, ' ').trim().toLocaleLowerCase()
+    latest.delete(key)
+    latest.set(key, requirement)
   }
-  return [...new Set(preferences)].slice(-15)
+  return [...latest.values()]
+    .sort((a, b) => a.sourceSeq - b.sourceSeq)
+    .map((requirement) => `${clip(requirement.text, 180)}${seqLabel(requirement.sourceSeq)}`)
 }
 
 const renderBrief = (blocks: readonly NormalizedBlackholeBlock[]): string => {
@@ -390,24 +439,32 @@ export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
     section('Files And Changes', extractFiles(normalized)),
     section('Commits', extractCommits(normalized)),
     section('Outstanding Context', extractOutstanding(normalized)),
-    section('User Preferences', extractPreferences(normalized)),
     freshBrief,
   ].filter(Boolean).join('\n\n---\n\n')
   const previous = input.previousSummary ? parseSummaryAst(stripPreviousNoise(input.previousSummary)) : parseSummaryAst('')
   const parsedFresh = parseSummaryAst(fresh)
-  const freshAst = input.briefEntries === undefined
+  const userSeqs = normalized.flatMap((block) => block.kind === 'user' ? [block.seq] : [])
+  const preferences = foldPreferences(
+    previous.sections['User Preferences'].map((item) => item.text),
+    input.messages,
+    input.seqs ?? [],
+    input.noisePatterns ?? [],
+  )
+  const freshAst = withSectionItems(input.briefEntries === undefined
     ? parsedFresh
     : {
       ...parsedFresh,
-      history: [...parsedFresh.history, ...summaryHistoryFromEntries(input.briefEntries)],
-    }
+      history: [...parsedFresh.history, ...summaryHistoryFromEntries(input.briefEntries, [], userSeqs)],
+    }, 'User Preferences', preferences)
   // `briefEntries` carries the whole fresh region as history, so the prose is
   // legitimately empty in that mode: the emptiness check has to look at the AST,
   // not at the prose, or every instant compile returns nothing.
   const emptyFresh = freshAst.history.length === 0
     && SUMMARY_SECTION_TITLES.every((title) => freshAst.sections[title].length === 0)
   if (!input.previousSummary && emptyFresh) return ''
-  const merged = mergeSummaryAst(previous, freshAst)
+  // The folded preference list already contains the carried items (minus the
+  // revoked ones), so the previous section must not be merged back in.
+  const merged = mergeSummaryAst(withSectionItems(previous, 'User Preferences', []), freshAst)
   return renderSummaryAst(merged, Math.max(64, input.maxTokens ?? 8192), BLACKHOLE_RECALL_NOTE)
 }
 

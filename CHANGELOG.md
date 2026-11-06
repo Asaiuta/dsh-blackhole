@@ -1,5 +1,83 @@
 # Changelog
 
+## Unreleased
+
+- **The default `blackhole` checkpoint spends its cap on content, not on
+  routes.** A 12-round simulation (40 tool calls per round, cap 8,192) of the
+  previous renderer: `* result N` rows were **50%** of the checkpoint, one
+  `Omitted source` line listing every scattered seq was another **10%** (537
+  tokens), selection used only **64%** of the cap, and the user's instruction
+  survived from **1 of 12** rounds. Same simulation now: 0 redundant rows, a
+  26-token omission line, 94% of the cap used, **12 of 12** instructions kept;
+  40 rounds stay bounded with no compaction failure.
+  - A standalone `* result M` row is a fallback route. The selector
+    (`BudgetCandidate.coveredBy`) drops it when a selected call row already
+    carries `-> result M` and pins that row instead; when the row cannot be
+    afforded the pointer stays, so reachability is unchanged.
+  - Pointers carried from an earlier checkpoint are optional. Re-parsed as
+    mandatory they would accumulate one per tool result for the whole session;
+    when one yields, its seq lands in the omission ranges. Carried call rows now
+    count their `-> result M` seq as a source, so a dropped row cannot leave its
+    result without a route (the new test caught exactly that).
+  - The omission notice merges the narrowest gaps down to six ranges and carries
+    earlier rounds' ranges forward instead of forgetting them.
+  - Per-line framing is priced at one token (the estimator's real cost of a
+    newline) instead of eight.
+- **Re-parsing a checkpoint no longer files history under `[Outstanding
+  Context]`.** `---` was skipped without leaving the current section, so every
+  carried history row joined the last section — whose final item is mandatory.
+  A `---` now opens history, a role header stays attached to the row it
+  introduced, and an unknown bracket line (`[Scope change]`) stays in its
+  section.
+- **User Preferences are a folded requirement state.** `\b(…|必须|不要|…)\b`
+  never matches Han text, so Chinese constraints lived only in history and were
+  evicted after a few rounds. The section now uses the same
+  `collectRequirementStates`/`foldRequirements` as `ledger` and `index`, folds
+  carried items with fresh ones (a repeated constraint is recorded once, a later
+  `现在可以…` closes an earlier checkpoint's constraint), and pins the newest 24
+  active constraints. The first Session Goal item is pinned too. Goal, scope
+  change and blocker detection gained Chinese vocabulary.
+- **History is ranked by kind as well as recency.** User text and tool errors
+  weigh 3, assistant prose 2, tool rows 1, so an old instruction outranks a
+  newer `read` row of the same cost.
+- **A small region compacted right after a large one is no longer rejected.**
+  The instant branch compared the new checkpoint (which carries the previous
+  one) against the fresh nodes only; a 12-call region after a 150-call one
+  failed `3749 >= 3120` although the real region was 6,529 tokens. Shrinkage is
+  now judged against the whole region, as `ledger` and `index` already did.
+- `tests/blackhole-carry.mjs` covers the above across nine rounds at a tight cap.
+- **English rule words match whole words.** Requirement extraction and the
+  checkpoint's constraint pinning matched them as substrings, so `only` fired on
+  `commonly`, `never` on `nevertheless`, `must` on `mustache` and `do not` on
+  `do nothing` — each turning an ordinary sentence into a pinned constraint in
+  `blackhole`, `ledger` and `index` alike. English words now need ASCII letter
+  edges (`ruleWordPattern`); Han words stay substrings, since Han text has no
+  word edges. Curly `don’t` and the `avoiding` / `preferred` inflections still
+  count.
+
+- **The `preset-standard` copy is re-aligned with `dsh-web-app@0.2.2-rc.1`.**
+  `@deepseek-ai/dsh-tool-subagent-control` 0.2.2 folds `list_agents` into its
+  main entry and drops the `./list-agents` export, so the leftover
+  `tool-subagent-list-agents` row threw `ERR_PACKAGE_PATH_NOT_EXPORTED`. The row
+  never started, the registry marked the whole preset broken, and the mode
+  dropdown — which renders only healthy presets — showed 标准模式加载失败 instead
+  of a startup crash. Removed the row and picked up the rest of the 0.2.2
+  baseline in the same pass: `tool-fs.applyPatch: false`, `tool-subagent`
+  `modelSelection` + `modelDiscovery` (replacing the dropped
+  `modelSelectionSettings`), `tool-plugin-manager` disabled via the
+  `profileContext` expression, and the missing `tool-plugin-market` row.
+
+- **`pnpm run check:preset` keeps that copy honest.** The new
+  `scripts/check-preset-baseline.mjs` reads the installed `app.asar`, extracts
+  the shipped `presets/standard.patch.yml`, diffs it against this bundle's
+  `preset-standard` row — whitelisting only the compaction swap and the
+  `blackhole-*` rows — and verifies every referenced package subpath against the
+  package's `exports`. It exits 0 with a skip notice when no installation is
+  found, so CI stays green; a stale row now fails a check instead of silently
+  breaking the preset at boot. `--preset <row-id>` applies the export check to
+  another preset (for example `--patch <profile>/cordis.patch.yml --preset
+  preset-custom-persona`).
+
 ## 0.5.0 — 2026-10-19
 
 - **The `preset-standard` copy no longer carries `toolFilter`.** The bundle patch

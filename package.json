@@ -51,7 +51,8 @@
     "prepare": "node build.mjs",
     "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "check": "pnpm run typecheck && pnpm run build"
+    "check": "pnpm run typecheck && pnpm run build && pnpm run check:preset",
+    "check:preset": "node scripts/check-preset-baseline.mjs"
   },
   "engines": {
     "node": "^22.19 || >=24",
