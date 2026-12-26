@@ -1,10 +1,15 @@
 /**
- * The declared DSH floor must cover what the engine actually injects.
+ * The declared DSH range must cover what the engine actually injects.
  *
- * `RoutingCompactionEngine` declares `sessionProjections`, which the official
- * `BasicCompactionEngine` only reads from 0.2.2 on. A floor that still advertises
- * 0.2.0-rc.2 installs cleanly and then leaves the host row pending — the same
- * shape as the 404 this floor was raised for.
+ * Floor: `RoutingCompactionEngine` declares `sessionProjections`, which the
+ * official `BasicCompactionEngine` only reads from 0.2.2 on. A floor that
+ * still advertises 0.2.0-rc.2 installs cleanly and then leaves the host row
+ * pending — the same shape as the 404 this floor was raised for.
+ *
+ * Ceiling: `<0.4.0` covers the 0.3.x line. On 0.3.0-rc.4 the compaction-basic
+ * and compaction sources are unchanged from 0.2.3-alpha.4 (only the host adds
+ * the `sessionData` provider that session-projection now injects), and the
+ * typecheck plus all offline suites run against 0.3.0-rc.4 devDependencies.
  *
  * Run: node tests/package-engines.mjs
  */
@@ -15,8 +20,8 @@ const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url
 
 assert.equal(
   pkg.engines.dsh,
-  '>=0.2.2-rc.1 <0.3.0',
-  'engines.dsh must advertise the first release whose compaction-basic injects sessionProjections',
+  '>=0.2.2-rc.1 <0.4.0',
+  'engines.dsh must cover the 0.2.2 floor (sessionProjections) and the verified 0.3.x line',
 )
 assert.match(pkg.engines.node, /\^22\.19|>=24/)
 

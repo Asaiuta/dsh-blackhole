@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.2
 
 - **The engine constructs on the 0.2.2 host again.** `RoutingCompactionEngine`
   restated `static inject` as `['llm', 'tokenMeter', 'sessions']`, but a subclass
@@ -12,11 +12,17 @@
   pending, and every `/blackhole-mode/*` request answered 404 while the settings
   page still rendered. `sessionProjections` is now declared alongside the other
   three services, and `tests/smoke-load.mjs` asserts it stays declared.
-- **The declared DSH floor rises to `>=0.2.2-rc.1`** (was `>=0.2.0-rc.2 <0.3.0`)
-  so the manifest matches what the engine injects: 0.2.0-rc.2's
-  `compaction-basic` has no `sessionProjections` service, so installing there
-  would leave the host row pending instead of failing loudly at install time.
-  `tests/package-engines.mjs` pins the floor.
+- **The declared DSH floor rises to `>=0.2.2-rc.1`, and the ceiling opens to `<0.4.0`.**
+  The floor matches what the engine injects: 0.2.0-rc.2's `compaction-basic` has
+  no `sessionProjections` service, so installing there would leave the host row
+  pending instead of failing loudly at install time. The old `<0.3.0` ceiling
+  rejected the official 0.3.x line even though 0.3.0-rc.4's `compaction-basic`
+  and `compaction` sources are unchanged from 0.2.3-alpha.4; the class only
+  needs the host's `sessionData` provider (mounted by `dsh-base` on 0.3) for
+  `session-projection` to resolve. `tests/package-engines.mjs` pins the range.
+  Verified against 0.3.0-rc.4 devDependencies: typecheck clean, 24/24 offline
+  suites pass, with `tests/smoke-load.mjs` composing `dsh-session-data-persisted`
+  the way the 0.3 host does.
 - **Development dependencies track the host again, and the tests that their API
   changes touch are fixed at the seam.** `@deepseek-ai/*` moved from
   `0.2.0-rc.2` to `0.2.3-alpha.4` (cordis `4.0.4` → `4.2.0-alpha.3`), so the

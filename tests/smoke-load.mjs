@@ -18,6 +18,7 @@ import LlmRuntime from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjection from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted'
 import Engine from '../lib/index.js'
 import * as BlackholeCommands from '../lib/commands-plugin.js'
 import * as BlackholeHttp from '../lib/http-plugin.js'
@@ -32,6 +33,7 @@ const stateDir = join(root, 'state').split('\\').join('/')
 await writeFile(configPath, `[
   { id: llm, name: '@deepseek-ai/dsh-llm' },
   { id: session, name: '@deepseek-ai/dsh-session-store' },
+  { id: session-data, name: '@deepseek-ai/dsh-session-data-persisted' },
   { id: session-projection, name: '@deepseek-ai/dsh-session-projection' },
   { id: token-meter, name: '@deepseek-ai/dsh-token-meter' },
   { id: timer, name: '@deepseek-ai/cordis-plugin-timer' },
@@ -58,6 +60,7 @@ const modules = new Map([
   ['@deepseek-ai/cordis-plugin-timer', (await import('@deepseek-ai/cordis-plugin-timer')).default],
   ['@deepseek-ai/dsh-llm', LlmRuntime],
   ['@deepseek-ai/dsh-session-store', SessionStore],
+  ['@deepseek-ai/dsh-session-data-persisted', PersistedSessionData],
   // The token meter declares `static inject = ['sessionProjections']`, so the
   // projection registry must be part of the composition or the meter (and with
   // it our engine's `inject`, which now restates the same four services) never

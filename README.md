@@ -6,13 +6,13 @@ Official DSH compaction by default, with three local compilers selected manually
 
 ## Get started
 
-Requires DSH `>=0.2.2-rc.1 <0.3.0` and Node `^22.19 || >=24`.
+Requires DSH `>=0.2.2-rc.1 <0.4.0` and Node `^22.19 || >=24`.
 
 ```bash
 # Desktop
-dsh plugin --profile desktop add https://github.com/Asaiuta/dsh-blackhole/releases/download/v0.5.1/dsh-blackhole-0.5.1.tgz
+dsh plugin --profile desktop add https://github.com/Asaiuta/dsh-blackhole/releases/download/v0.5.2/dsh-blackhole-0.5.2.tgz
 # Web
-dsh plugin --profile web add https://github.com/Asaiuta/dsh-blackhole/releases/download/v0.5.1/dsh-blackhole-0.5.1.tgz
+dsh plugin --profile web add https://github.com/Asaiuta/dsh-blackhole/releases/download/v0.5.2/dsh-blackhole-0.5.2.tgz
 ```
 
 Open **Settings → Context compaction**. No YAML changes are required: the initial selection uses the installed DSH `BasicCompactionEngine.summarize()` directly, including its prompt, model policies, tool history and cancellation behavior.
