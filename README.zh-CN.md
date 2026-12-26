@@ -9,7 +9,10 @@
 需要 DSH `>=0.2.2-rc.1 <0.3.0` 和 Node `^22.19 || >=24`。
 
 ```bash
-dsh plugin --profile web add dsh-blackhole
+# 桌面端
+dsh plugin --profile desktop add https://github.com/Asaiuta/dsh-blackhole/releases/download/v0.5.1/dsh-blackhole-0.5.1.tgz
+# Web 端
+dsh plugin --profile web add https://github.com/Asaiuta/dsh-blackhole/releases/download/v0.5.1/dsh-blackhole-0.5.1.tgz
 ```
 
 加载插件后，打开 **设置 → 上下文压缩**。无需修改 YAML，初始选择就是官方压缩。
