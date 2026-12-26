@@ -19,6 +19,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { withCompactionServices } from './compaction-context.mjs'
 import {
   BLACKHOLE_RECALL_NOTE, DEFAULT_INSTANT_OPTIONS, RoutingCompactionEngine,
   compileBlackholeSummary, compileInstantRegion, estimateEntryTokens,
@@ -104,7 +105,7 @@ const session = {
   requestHeader() { return { config: { provider: 'deepseek', model: 'deepseek-chat' } } },
 }
 const dir = await mkdtemp(join(tmpdir(), 'dsh-blackhole-budget-'))
-const ctx = new Context()
+const ctx = withCompactionServices(new Context())
 for (const level of ['info', 'warn', 'debug', 'error']) ctx.logger[level] = () => {}
 const engine = new RoutingCompactionEngine(ctx, {
   auto: false,
@@ -114,13 +115,14 @@ const engine = new RoutingCompactionEngine(ctx, {
   checkpointScale: 0,
   stateDir: dir,
 })
+engine.modeController.setMode('blackhole')
 const hybrid = await engine.summarize(
   { system: 'sys', tools: [], messages },
   { id: 'sess-budget', options: {}, session },
 )
 await rm(dir, { recursive: true, force: true })
 
-assert.equal(hybrid.provider, 'instant', 'no endpoint → the deterministic entrance')
+assert.equal(hybrid.provider, 'instant', 'manual local selection uses the deterministic entrance')
 const hybridText = hybrid.summary[0].text
 const hybridTokens = estimateEntryTokens(hybridText)
 assert.ok(hybridTokens <= LIMIT, `hybrid cost ${hybridTokens} exceeds ${LIMIT}`)

@@ -1,17 +1,9 @@
-/**
- * Configuration for the Responses-assisted compaction backend.
- *
- * @module dsh-blackhole/config
- */
-
+/** Official policy schema and local compiler budgets; old routing fields are inert. */
 import z from '@deepseek-ai/schemastery'
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
+import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 
-/**
- * One Responses-capable endpoint, matched against the DSH provider route the
- * latest request ran on. A remote compaction v2 attempt is made only for
- * providers with a matching endpoint; everything else falls back to the
- * inherited native LLM summarizer.
- */
+/** Endpoint shape retained for standalone protocol utilities, not the mounted engine. */
 export interface ResponsesEndpointConfig {
   /**
    * DSH provider route key this endpoint serves (e.g. `openai`, `opencode`).
@@ -74,102 +66,6 @@ const endpointSchema = z.object({
   headers: z.dict(z.string()),
 })
 
-export const CompactionResponsesConfigSchema = z.object({
-  // Inherited BasicCompactionEngine knobs (same fields, same defaults as
-  // @deepseek-ai/dsh-compaction-basic).
-  thresholdRatio: z.number(),
-  retainRatio: z.number(),
-  retainTokens: z.number().step(1).min(0),
-  summarizationProvider: z.string(),
-  summarizationModel: z.string(),
-  maxTokens: z.number().step(1).min(1),
-  compactionRetries: z.number().step(1).min(0),
-  maxOverflowRetries: z.number().step(1).min(0),
-  modelPolicies: z.array(z.object({
-    provider: z.string().required(),
-    model: z.string().required(),
-    thresholdRatio: z.number(),
-    retainRatio: z.number(),
-    retainTokens: z.number().step(1).min(0),
-    summarizationProvider: z.string(),
-    summarizationModel: z.string(),
-    maxTokens: z.number().step(1).min(1),
-    compactionRetries: z.number().step(1).min(0),
-    maxOverflowRetries: z.number().step(1).min(0),
-  })),
-  /** Mount automatic between-step pressure + overflow recovery. Default true. */
-  auto: z.boolean().default(true),
-
-  // Responses-assisted knobs.
-  /** Endpoints eligible for remote Responses compaction v2. */
-  endpoints: z.array(endpointSchema).default([]),
-  /**
-   * Abort the remote attempt after this many ms and fall back (0 = no
-   * timeout, the request signal alone governs). Default 120000.
-   */
-  timeoutMs: z.number().step(1).min(0).default(120000),
-  /**
-   * When the remote attempt fails, fall back to the inherited native
-   * summarizer. Default true. Set false to fail the compaction instead — the
-   * failure then surfaces through the normal compaction error path and the
-   * checkpoint does not silently switch engines.
-   */
-  fallbackToLlm: z.boolean().default(true),
-  /**
-   * Directory for persisted remote compaction state (per-session replacement
-   * history). Defaults to `$DSH_HOME/plugins/dsh-blackhole/state`.
-   */
-  stateDir: z.string(),
-  /**
-   * Persist the opaque replacement history returned by the server. Default
-   * true. The persisted artifact is the Codex-style bridge for later
-   * Responses replay; point `stateDir` somewhere durable on multi-host setups.
-   */
-  persistRemoteHistory: z.boolean().default(true),
-  /**
-   * Token budget for the most recent user messages retained verbatim in the
-   * replacement history (Codex reserves 20K). Default 20000.
-   */
-  retainedMessageTokenBudget: z.number().step(1).min(0).default(20000),
-})
-
-/** The plugin's validated config shape (schemastery keeps object fields optional by default). */
-export interface CompactionResponsesConfig {
-  thresholdRatio?: number
-  retainRatio?: number
-  retainTokens?: number
-  summarizationProvider?: string
-  summarizationModel?: string
-  maxTokens?: number
-  compactionRetries?: number
-  maxOverflowRetries?: number
-  modelPolicies?: Array<{
-    provider: string
-    model: string
-    thresholdRatio?: number
-    retainRatio?: number
-    retainTokens?: number
-    summarizationProvider?: string
-    summarizationModel?: string
-    maxTokens?: number
-    compactionRetries?: number
-    maxOverflowRetries?: number
-  }>
-  auto?: boolean
-  endpoints?: ResponsesEndpointConfig[]
-  timeoutMs?: number
-  fallbackToLlm?: boolean
-  stateDir?: string
-  persistRemoteHistory?: boolean
-  retainedMessageTokenBudget?: number
-  /**
-   * The persisted random installation id sent as `x-codex-installation-id`;
-   * resolved lazily and written next to the state dir. Set to empty string to
-   * disable (equivalent to `sendIdentityHeaders: false` on every endpoint).
-   */
-  installationId?: string
-}
-
 /** Normalize the baseUrl into the exact URL the request goes to. */
 export function responsesEndpointUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '')
@@ -181,33 +77,13 @@ export function responsesEndpointUrl(baseUrl: string): string {
 
 // ── hybrid routing knobs ────────────────────────────────────────────────────
 
-/**
- * Fallback chain after a remote Responses compaction v2 attempt fails.
- *
- * - `instant` (default): hand the shadowed region to the local deterministic
- *   VCC-style compiler (zero model calls, near-lossless `(seq N)` pointers);
- * - `instant-then-llm`: try the local compiler first, then the native one-shot
- *   LLM summarizer if even the compiler fails (it should not);
- * - `llm`: legacy behavior — go straight to the native one-shot LLM summarizer.
- */
+/** Legacy YAML values accepted during upgrade; they no longer select a backend. */
 export type CompactionFallbackMode = 'instant' | 'instant-then-llm' | 'llm'
 
-/**
- * Checkpoint body format. Orthogonal to {@link CompactionFallbackMode}: the
- * fallback chain decides *which backend* produces the checkpoint, this decides
- * *what the checkpoint looks like*.
- *
- * - `blackhole` (default): compiled VCC entries with `(seq N)` recovery
- *   pointers — keeps prose, drops verbatim paths;
- * - `ledger`: verbatim P/F/C atoms + a write timeline — keeps verbatim paths
- *   and failure lines, drops all prose (no "why");
- * - `index`: one `#seq` row per tool result + verbatim failure lines + quoted
- *   user instructions — every result stays reachable through `recall #N`
- *   without copying any tool output, and no prose is kept.
- */
+/** The three local compilers; native mode delegates to the official engine. */
 export type CheckpointFormat = 'blackhole' | 'ledger' | 'index'
 
-/** Every valid checkpoint format, for parsing command input. */
+/** Every local checkpoint format. */
 export const CHECKPOINT_FORMATS: readonly CheckpointFormat[] = ['blackhole', 'ledger', 'index']
 
 /** Compiler knobs for the deterministic VCC-style branch. */
@@ -250,26 +126,20 @@ export interface CompilerCompactionConfig {
   toolsPerTurn?: number
 }
 
-/**
- * Hybrid routing knobs over {@link CompactionResponsesConfig}.
- *
- * A matched Responses endpoint always takes the remote path first; the
- * fallback chain then depends on {@link CompactionFallbackMode}. Targets with
- * no matching endpoint always take the local deterministic compiler path.
- */
-export interface HybridCompactionConfig extends CompactionResponsesConfig, CompilerCompactionConfig {
-  /**
-   * Fallback chain after a remote attempt fails (see {@link CompactionFallbackMode}).
-   * Default `instant`. The legacy `fallbackToLlm` boolean maps on top:
-   * an explicit `fallbackToLlm: false` forces `instant` even when this is unset.
-   */
+/** Local budgets plus official policy fields. Old routing fields are accepted but inert. */
+export interface HybridCompactionConfig extends BasicCompactionConfig, CompilerCompactionConfig {
+  stateDir?: string
+  /** @deprecated Select a mode explicitly in Settings. */
   fallbackMode?: CompactionFallbackMode
-  /**
-   * Checkpoint body format (see {@link CheckpointFormat}). Default `blackhole`.
-   * Runtime-switchable via `/blackhole-mode format <blackhole|ledger|index>`, with
-   * an optional per-session override (`/blackhole-mode format index session`).
-   */
+  /** @deprecated Select a mode explicitly in Settings. */
   format?: CheckpointFormat
+  /** @deprecated Remote Responses compaction is no longer mounted. */
+  endpoints?: ResponsesEndpointConfig[]
+  timeoutMs?: number
+  fallbackToLlm?: boolean
+  persistRemoteHistory?: boolean
+  retainedMessageTokenBudget?: number
+  installationId?: string
   /** Token budget for the ledger fact section (P/F/C). Default 600. */
   ledgerBudget?: number
   /** Token budget for the ledger write timeline. Default 400. */
@@ -290,50 +160,19 @@ export interface HybridCompactionConfig extends CompactionResponsesConfig, Compi
   requirementChars?: number
 }
 
-/** Endpoints + base policy + hybrid routing + local compiler knobs. */
+/** Reuse the installed DSH schema so new official policies do not silently disappear. */
 export const HybridCompactionConfigSchema = z.object({
-  // Inherited BasicCompactionEngine knobs (same fields, same defaults).
-  thresholdRatio: z.number(),
-  retainRatio: z.number(),
-  retainTokens: z.number().step(1).min(0),
-  summarizationProvider: z.string(),
-  summarizationModel: z.string(),
-  maxTokens: z.number().step(1).min(1),
-  compactionRetries: z.number().step(1).min(0),
-  maxOverflowRetries: z.number().step(1).min(0),
-  modelPolicies: z.array(z.object({
-    provider: z.string().required(),
-    model: z.string().required(),
-    thresholdRatio: z.number(),
-    retainRatio: z.number(),
-    retainTokens: z.number().step(1).min(0),
-    summarizationProvider: z.string(),
-    summarizationModel: z.string(),
-    maxTokens: z.number().step(1).min(1),
-    compactionRetries: z.number().step(1).min(0),
-    maxOverflowRetries: z.number().step(1).min(0),
-  })),
-  /** Mount automatic between-step pressure + overflow recovery. Default true. */
-  auto: z.boolean().default(true),
-
-  // Responses-assisted knobs (same as the legacy engine).
-  /** Endpoints eligible for remote Responses compaction v2. */
-  endpoints: z.array(endpointSchema).default([]),
-  /** Abort the remote attempt after this many ms (0 = no timeout). Default 120000. */
-  timeoutMs: z.number().step(1).min(0).default(120000),
-  /** Legacy: when remote fails, fall back to the native LLM summarizer. Default true. */
-  fallbackToLlm: z.boolean().default(true),
-  /** Directory for persisted remote compaction state. */
+  ...BasicCompactionEngine.Config.dict,
   stateDir: z.string(),
-  /** Persist the opaque replacement history returned by the server. Default true. */
-  persistRemoteHistory: z.boolean().default(true),
-  /** Token budget for the newest user messages retained verbatim. Default 20000. */
-  retainedMessageTokenBudget: z.number().step(1).min(0).default(20000),
-
-  // Hybrid routing + local compiler knobs.
-  /** Fallback chain after a remote attempt fails. Default `instant`. */
+  // Existing YAML remains loadable, but only a new settings-page selection
+  // opts into local compaction. These fields never select a backend.
+  endpoints: z.array(endpointSchema),
+  timeoutMs: z.number(),
+  fallbackToLlm: z.boolean(),
+  persistRemoteHistory: z.boolean(),
+  retainedMessageTokenBudget: z.number(),
+  installationId: z.string(),
   fallbackMode: z.string(),
-  /** Checkpoint body format: `blackhole` (default), `ledger` or `index`. */
   format: z.string(),
   /** Token budget for the ledger fact section (P/F/C). Default 600. */
   ledgerBudget: z.number().step(1).min(50),
@@ -413,4 +252,14 @@ export function resolveEndpoints(
       sendIdentityHeaders: endpoint.sendIdentityHeaders !== false,
     }
   })
+}
+
+/** Only fields owned by the installed official backend reach its strict constructor. */
+export function resolveBasicConfig(config: HybridCompactionConfig): BasicCompactionConfig {
+  const basicKeys = new Set(Object.keys(BasicCompactionEngine.Config.dict ?? {}))
+  const localKeys = new Set(Object.keys(HybridCompactionConfigSchema.dict ?? {}))
+  for (const key of Object.keys(config)) {
+    if (!localKeys.has(key)) throw new Error(`Unknown dsh-blackhole configuration field: ${key}`)
+  }
+  return Object.fromEntries(Object.entries(config).filter(([key]) => basicKeys.has(key))) as BasicCompactionConfig
 }

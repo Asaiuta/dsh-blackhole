@@ -35,6 +35,7 @@
  */
 
 import { selectBudget } from './budget.ts'
+import { isHarnessContextSource, isTransientContextSource } from './message-sources.ts'
 
 // ── tokenizer (VCC `_tokenize` / `_TOK_RE`) ────────────────────────────────
 
@@ -787,6 +788,7 @@ export function compileInstantRegion(
   for (const node of nodes) {
     const message = node.message
     if (message === null || message === undefined || message.content === undefined) continue
+    if (isTransientContextSource(message.source)) continue
     // DSH 0.2.0-rc promotes tool results to first-class tool-role messages
     // (toolCallId + isError live on the message); register the pointer here so
     // earlier assistant one-liners can reference `-> result N`.
@@ -849,6 +851,10 @@ export function compileInstantRegion(
   for (const node of nodes) {
     const message = node.message
     if (message === null || message === undefined || message.content === undefined) continue
+    if (isTransientContextSource(message.source)) {
+      stats.noiseElided += 1
+      continue
+    }
     if (message.role === 'assistant') {
       let header = ''
       for (const block of message.content) {
@@ -999,29 +1005,29 @@ export function compileInstantRegion(
           if (options.collapseSkills !== false) text = collapseSkillText(text)
           if (text.length === 0) continue
           surviving += 1
-          header = roleHeader('user')
+          header = roleHeader(isHarnessContextSource(message.source) ? 'context' : 'user')
           const kept = truncateTokens(text, effective.userTextTokens, seqRef(node.seq))
           pushEntry(node.seq, header + kept.text, 'text')
         } else if (block.type === 'image') {
           stats.images += 1
           surviving += 1
-          header = roleHeader('user')
+          header = roleHeader(isHarnessContextSource(message.source) ? 'context' : 'user')
           pushEntry(node.seq, header + `${imageLabel(block)} (${seqRef(node.seq)})`, 'media')
         } else if (block.type === 'document') {
           stats.documents += 1
           surviving += 1
-          header = roleHeader('user')
+          header = roleHeader(isHarnessContextSource(message.source) ? 'context' : 'user')
           pushEntry(node.seq, header + `[document] (${seqRef(node.seq)})`, 'media')
         } else if (block.type === 'file') {
           stats.documents += 1
           surviving += 1
-          header = roleHeader('user')
+          header = roleHeader(isHarnessContextSource(message.source) ? 'context' : 'user')
           pushEntry(node.seq, header + `${fileLabel(block)} (${seqRef(node.seq)})`, 'media')
         } else {
           const text = sanitize(block.text ?? '')
           if (text.length === 0) continue
           surviving += 1
-          header = roleHeader('user')
+          header = roleHeader(isHarnessContextSource(message.source) ? 'context' : 'user')
           const kept = truncateTokens(text, effective.userTextTokens, seqRef(node.seq))
           pushEntry(node.seq, header + kept.text, 'text')
         }
@@ -1030,7 +1036,7 @@ export function compileInstantRegion(
         stats.noiseElided += 1
         pushEntry(
           node.seq,
-          `${roleHeader('user')}* [user message elided: noise-only] (${seqRef(node.seq)})`,
+          `${roleHeader(isHarnessContextSource(message.source) ? 'context' : 'user')}* [user message elided: noise-only] (${seqRef(node.seq)})`,
           'note',
         )
       }

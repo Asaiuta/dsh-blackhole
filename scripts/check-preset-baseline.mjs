@@ -27,7 +27,6 @@ const ALLOWED_NAME_OVERRIDE = new Map([
   ["compaction/compaction-basic", new Set(["@deepseek-ai/dsh-compaction-basic", "dsh-blackhole"])],
 ]);
 const ALLOWED_EXTRA_IN_BUNDLE = new Set([
-  "compaction/blackhole-commands",
   "compaction/blackhole-tools",
   "compaction/blackhole-http",
 ]);

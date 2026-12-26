@@ -59,6 +59,7 @@ const CSS = `
 .dsh-bh-label{flex:1;min-width:0;font-size:13px;font-weight:500;line-height:1.5;color:var(--dsw-alias-label-primary)}
 .dsh-bh-hint{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
 .dsh-bh-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.dsh-bh-mode{max-width:100%}
 
 /* ── badges, reset buttons, values ───────────────────────────────────────── */
 .dsh-bh-badge{padding:1px 6px;border-radius:var(--radius-md,6px);font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);background:color-mix(in oklab,var(--dsw-alias-label-secondary) 14%,transparent)}
@@ -105,6 +106,10 @@ const CSS = `
 	.dsh-bh-title{font-size:18px}
 	.dsh-bh-panes{grid-template-columns:1fr;gap:12px}
 	.dsh-bh-pre{max-height:220px}
+}
+@container (max-width:480px){
+	.dsh-bh-mode{width:100%;grid-auto-columns:minmax(0,1fr)}
+	.dsh-bh-mode [role="tab"]{padding:4px 6px;min-height:28px;height:auto;white-space:normal;line-height:1.35}
 }
 `
 

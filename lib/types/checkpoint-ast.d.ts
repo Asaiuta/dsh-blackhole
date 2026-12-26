@@ -32,6 +32,8 @@ export declare function summaryHistoryFromEntries(entries: readonly {
 export declare function withSectionItems(ast: SummaryAst, section: SummarySectionName, texts: readonly string[]): SummaryAst;
 /** Merge by stable item identity; retain later updates and append new evidence. */
 export declare function mergeSummaryAst(previous: SummaryAst, fresh: SummaryAst): SummaryAst;
+/** Bound event detail when a durable task lifecycle can reconstruct active state. */
+export declare function boundSummaryHistory(ast: SummaryAst, maxTokens: number): SummaryAst;
 /**
  * Union seqs and ranges, then merge the narrowest gaps until at most
  * {@link MAX_OMISSION_RANGES} remain. The notice may then also span retained

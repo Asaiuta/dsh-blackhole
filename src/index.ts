@@ -1,43 +1,13 @@
-/**
- * dsh-blackhole: dual-pipeline compaction backend for DeepSeek
- * Harness — official server-side Responses compaction v2 for OpenAI-routed
- * targets, with a deterministic VCC-style local compiler as the zero-cost
- * fallback and for every other provider.
- *
- * The default export is the hybrid `RoutingCompactionEngine`: it subclasses
- * the official `BasicCompactionEngine`, inheriting the whole
- * pressure/retention/replay machinery and the token-meter pricing, and
- * routes inside the single `summarize()` hook:
- *
- *   - OpenAI (or any provider with a configured Responses endpoint):
- *     remote Responses compaction v2 (the same protocol Codex's remote
- *     compaction uses), persisting the opaque replacement history;
- *   - remote failure (no endpoint, missing key, timeout, protocol error):
- *     local deterministic VCC-style compiler (zero model calls) by default,
- *     or the native one-shot LLM summarizer via `fallbackMode: "llm"`;
- *   - every other provider: local compiler, straight away.
- *
- * The local compiler is VCC's conversation-compiler principle ported into
- * DSH (rules adapted from the MIT-licensed `dsh-compaction-instant`): only
- * original tokens, every elision carries a `(seq N)` pointer resolved against
- * the real durable session log.
- *
- * @module dsh-blackhole
- */
-
+/** Official-by-default compaction with opt-in local compilers and conditional recall. */
 export { RoutingCompactionEngine, resolveRegionSeqs } from './hybrid.ts'
 export { RoutingCompactionEngine as default } from './hybrid.ts'
-export type { HybridCompiledSummary } from './hybrid.ts'
-export { ResponsesCompactionEngine } from './responses-engine.ts'
 // Config surface (both schemas + the shared endpoint resolver).
 export {
-  CompactionResponsesConfigSchema,
   HybridCompactionConfigSchema,
   responsesEndpointUrl,
   resolveEndpoints,
 } from './config.ts'
 export type {
-  CompactionResponsesConfig,
   CompactionFallbackMode,
   CompilerCompactionConfig,
   HybridCompactionConfig,
@@ -180,26 +150,8 @@ export type {
   RecallCommandRegistry,
   RecallCommandResult,
 } from './recall-command.ts'
-// Runtime compaction-mode command adapter (late-bound dsh-commands surface).
-export {
-  createModeCommand,
-  MODE_COMMAND_NAME,
-  parseModeCommandInput,
-  registerModeCommand,
-  clearRuntimeModeOverride,
-  loadRuntimeModeOverride,
-  saveRuntimeModeOverride,
-  runtimeModeFilePath,
-  RUNTIME_MODE_FILE,
-} from './mode-command.ts'
-export type {
-  BlackholeModeController,
-  ModeCommandDefinition,
-  ModeCommandInvocation,
-  ModeCommandRegistry,
-  ModeCommandResult,
-  RuntimeModeOverride,
-} from './mode-command.ts'
+export { COMPACTION_MODES, RUNTIME_MODE_FILE, getModeController, isCompactionMode, resolveModeDirectory } from './runtime-mode.ts'
+export type { BlackholeModeController, CompactionMode } from './runtime-mode.ts'
 // Settings-page bridge: JSON routes over the same modeController seam.
 export {
   createModeRoutes,

@@ -26,6 +26,8 @@ import {
 } from './recall-output.ts'
 import { recallQueryTerms, recallRegexFromQuery } from './recall-regex.ts'
 import { recallTranscriptSnippets } from './recall-snippets.ts'
+import { forgeRecallArguments, isForgeFileTool } from './forge-arguments.ts'
+import { readForgeReceipt, forgeReceiptLine } from './forge-evidence.ts'
 
 export type { RecallDrillDown, RecallFileMatch, RecallFileOperation } from './recall-files.ts'
 
@@ -246,6 +248,7 @@ const searchArguments = (
   rendered: string,
   toolName: string,
 ): string => {
+  if (args !== undefined && isForgeFileTool(toolName)) return forgeRecallArguments(toolName, args)
   const mutationTool = isRecallFileMutationTool(toolName)
   if (args === undefined) {
     // A malformed JSON argument can still contain a complete file body. Do
@@ -420,8 +423,10 @@ const renderMessage = (message: BlackholeMessage, seq: number): {
 
 function buildRecallEntry(session: RecallSession, event: RecallEvent): RecallEntry | undefined {
   if (!Number.isSafeInteger(event.seq)) return undefined
-  const message = session.deriveEventMessage(event)
+  let message = session.deriveEventMessage(event)
   if (message === null) return undefined
+  const receipt = readForgeReceipt(event as unknown as import('./session-access.ts').SessionEventLike)
+  if (receipt) message = { ...message, content: [{ type: 'text', text: forgeReceiptLine(receipt) }, ...message.content ?? []] }
   const rendered = renderMessage(message, event.seq)
   let expandedText: string | undefined
   const entry: RecallEntry = {

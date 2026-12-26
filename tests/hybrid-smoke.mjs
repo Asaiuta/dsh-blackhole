@@ -1,23 +1,10 @@
-/**
- * Hybrid engine smoke test: the dual-pipeline router on one seam.
- *
- * Covers:
- *   1. the deterministic local compiler (unit level);
- *   2. seq resolution against a fake session event log;
- *   3. remote success for an OpenAI-routed target (local fake HTTP endpoint);
- *   4. remote failure → instant fallback (default mode);
- *   5. no endpoint match → instant, no network;
- *   6. fallbackMode 'llm' → remote failure → native LLM summarizer;
- *   7. legacy fallbackToLlm:false → instant, no LLM call.
- *
- * Run: node tests/hybrid-smoke.mjs
- */
-import { createServer } from 'node:http'
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { withCompactionServices } from './compaction-context.mjs'
 import {
   compileInstantRegion, joinInstantEntries, resolveRegionSeqs,
   DEFAULT_INSTANT_OPTIONS, RoutingCompactionEngine,
@@ -95,6 +82,7 @@ const fakeAgent = (provider, model) => ({
   options: {},
   session: {
     ...session,
+    toolHistory() { return {tools:[],updates:[]} },
     requestHeader() { return { config: { provider, model } } },
   },
 })
@@ -104,7 +92,7 @@ const longMessages = eventMessages.map((message, index) => ({
 }))
 
 const stubCtx = (llm) => {
-  const context = new Context()
+  const context = withCompactionServices(new Context())
   if (llm !== undefined) context.llm = llm
   context.logger.info = () => {}
   context.logger.warn = () => {}
@@ -120,172 +108,67 @@ const instantProvider = async (engine, agent, messages) => {
   return result.summary[0].text
 }
 
-// ── 3. remote success (OpenAI target + local fake endpoint) ─────────────
-const remoteSeen = {}
-const server = createServer((req, res) => {
-  let raw = ''
-  req.on('data', (chunk) => { raw += chunk })
-  req.on('end', () => {
-    remoteSeen.body = JSON.parse(raw)
-    remoteSeen.auth = req.headers.authorization
-    res.writeHead(200, { 'content-type': 'text/event-stream' })
-    const events = [
-      { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Remote summary: parser fixed.' }] } },
-      { type: 'response.output_item.done', item: { type: 'compaction', encrypted_content: 'opaque' } },
-      { type: 'response.completed', response: { usage: { input_tokens: 900, output_tokens: 40 } } },
-    ]
-    for (const e of events) res.write(`data: ${JSON.stringify(e)}\n\n`)
-    res.end('data: [DONE]\n\n')
+// Default requests must be identical to the installed official summarizer.
+const dir = await mkdtemp(join(tmpdir(), 'blackhole-native-'))
+const originalFetch = globalThis.fetch
+globalThis.fetch = () => { throw new Error('remote Responses path must never run') }
+const calls = []
+const llm = { async *stream(options) {
+  calls.push(options)
+  yield {type:'block-start',index:0,blockType:'text'}
+  yield {type:'text-delta',index:0,text:'Official checkpoint'}
+  yield {type:'block-end',index:0,block:{type:'text',text:'Official checkpoint'}}
+  yield {type:'finish',reason:{kind:'stop'}}
+} }
+try {
+  const config = {auto:false,maxTokens:4096,headroomTokens:5000,modelPolicies:[{
+    provider:'openai',model:'gpt-5',summarizationProvider:'summary',summarizationModel:'small',maxTokens:777,
+  }]}
+  await writeFile(join(dir,'runtime-mode.json'), JSON.stringify({fallbackMode:'instant',format:'ledger',remoteEnabled:true,sessionFormats:{'sess-1':'index'}}))
+  const engine = new RoutingCompactionEngine(stubCtx(llm), {
+    ...config,stateDir:dir,format:'index',fallbackMode:'instant',fallbackToLlm:false,
+    endpoints:[{provider:'*',baseUrl:'https://unused.invalid/v1',apiKey:'unused'}],
   })
-})
-await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-const { port } = server.address()
-
-const dir = await mkdtemp(join(tmpdir(), 'dsh-blackhole-hybrid-'))
-const engine = new RoutingCompactionEngine(stubCtx(), {
-  auto: false,
-  endpoints: [{ provider: 'openai', model: 'gpt-5', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', label: 'fake' }],
-  stateDir: dir,
-})
-
-const remote = await engine.summarize(
-  { system: 'sys', tools: [], messages: longMessages },
-  fakeAgent('openai', 'gpt-5'),
-)
-assert.equal(remote.provider, 'fake') // label defaults to baseUrl host
-assert.equal(remote.summary[0].text, 'Remote summary: parser fixed.')
-assert.equal(remoteSeen.auth, 'Bearer k')
-assert.equal(remoteSeen.body.input.at(-1).type, 'compaction_trigger')
-console.log('OK: OpenAI target → remote v2 success (state saved, no local compile)')
-
-const replayTail = [
-  { id: 'tail-u', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Continue from the remote checkpoint.' }] },
-  { id: 'tail-a', role: 'assistant', source: { kind: 'model', provider: 'openai', model: 'gpt-5' }, content: [{ type: 'text', text: 'Continuing.' }] },
-]
-await engine.summarize(
-  { system: 'sys', tools: [], messages: replayTail },
-  fakeAgent('openai', 'gpt-5'),
-)
-assert.ok(remoteSeen.body.input.some((item) => item.type === 'compaction' && item.encrypted_content === 'opaque'))
-assert.ok(remoteSeen.body.input.some((item) => item.type === 'message' && item.content?.some((part) => part.text === 'Continue from the remote checkpoint.')))
-console.log('OK: next remote compaction replays opaque history + completed trailing turn')
-
-// ── 3b. official compaction-only response stays a remote success ─────────
-// The Responses API may return only an opaque compaction item.  There is no
-// readable assistant message to project, but that is still a valid remote
-// compaction and must not be mistaken for a failed request / instant fallback.
-const compactionOnly = createServer((req, res) => {
-  req.resume()
-  req.on('end', () => {
-    res.writeHead(200, { 'content-type': 'text/event-stream' })
-    const events = [
-      { type: 'response.output_item.done', item: { type: 'compaction', encrypted_content: 'opaque-only' } },
-      { type: 'response.completed', response: { usage: { input_tokens: 901, output_tokens: 1 } } },
-    ]
-    for (const e of events) res.write(`data: ${JSON.stringify(e)}\n\n`)
-    res.end('data: [DONE]\n\n')
+  assert.equal(engine.modeController.getMode(),'native')
+  assert.equal(engine.ctx.get('responsesCompactionReplay'),undefined, 'no stale opaque replay bridge is published')
+  const official = new BasicCompactionEngine(stubCtx(llm), config)
+  const input = {system:'sys',tools:[],messages:longMessages}
+  const owner = fakeAgent('openai','gpt-5')
+  const actual = await engine.summarize(input,owner)
+  const expected = await official.summarize(input,owner)
+  assert.deepEqual(calls[0],calls[1], 'exact request envelope, prompt, tool history and model policy parity')
+  assert.deepEqual(actual,expected)
+  assert.equal(calls[0].provider,'summary')
+  assert.equal(calls[0].model,'small')
+  assert.equal(calls[0].maxTokens,777)
+  assert.deepEqual(calls[0].toolHistory,{tools:[],updates:[]})
+  const configured = new RoutingCompactionEngine(stubCtx(llm), {
+    auto:false,stateDir:join(dir,'explicit'),summarizationProvider:'summary',summarizationModel:'small',
   })
-})
-await new Promise((resolve) => compactionOnly.listen(0, '127.0.0.1', resolve))
-const engineOnly = new RoutingCompactionEngine(stubCtx(), {
-  auto: false,
-  endpoints: [{ provider: 'openai', model: 'gpt-5', baseUrl: `http://127.0.0.1:${compactionOnly.address().port}/v1`, apiKey: 'k', label: 'fake-only' }],
-  stateDir: dir,
-})
-const opaqueOnly = await engineOnly.summarize(
-  { system: 'sys', tools: [], messages: longMessages },
-  fakeAgent('openai', 'gpt-5'),
-)
-assert.equal(opaqueOnly.provider, 'fake-only')
-assert.equal(opaqueOnly.model, 'gpt-5')
-assert.match(opaqueOnly.summary[0].text, /^Remote Responses compaction applied for openai\/gpt-5/)
-assert.equal((await engineOnly.state.load('sess-1')).replacementHistory.at(-1).encrypted_content, 'opaque-only')
-console.log('OK: remote compaction-only response → portable remote checkpoint (no instant fallback)')
-
-// ── 4. remote failure → instant (default fallbackMode) ──────────────────
-const failing = createServer((req, res) => {
-  req.resume()
-  req.on('end', () => {
-    res.writeHead(500, { 'content-type': 'text/plain' })
-    res.end('boom')
-  })
-})
-await new Promise((resolve) => failing.listen(0, '127.0.0.1', resolve))
-const engine2 = new RoutingCompactionEngine(stubCtx(), {
-  auto: false,
-  endpoints: [{ provider: 'openai', model: 'gpt-5', baseUrl: `http://127.0.0.1:${failing.address().port}/v1`, apiKey: 'k', label: 'fake' }],
-  stateDir: dir,
-})
-const fallback = await engine2.summarize(
-  { system: 'sys', tools: [], messages: longMessages },
-  fakeAgent('openai', 'gpt-5'),
-)
-assert.equal(fallback.provider, 'instant')
-assert.ok(fallback.summary[0].text.includes('seq 0'))
-assert.equal(await engine2.state.load('sess-1'), undefined)
-console.log('OK: remote 500 → instant fallback (zero model calls)')
-
-// ── 5. no endpoint match → instant, no network ──────────────────────────
-const engine3 = new RoutingCompactionEngine(stubCtx(), {
-  auto: false,
-  endpoints: [{ provider: 'openai', model: 'gpt-5', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', label: 'fake' }],
-  stateDir: dir,
-})
-const local = await engine3.summarize(
-  { system: 'sys', tools: [], messages: longMessages },
-  fakeAgent('deepseek', 'deepseek-chat'),
-)
-assert.equal(local.provider, 'instant')
-assert.ok(local.summary[0].text.includes('Message number'))
-console.log('OK: deepseek target → instant, no remote attempt')
-
-// ── 6. fallbackMode 'llm' → remote failure → native LLM ─────────────────
-let llmCalls = 0
-const llmEngine = new RoutingCompactionEngine(stubCtx({
-  async *stream() {
-    llmCalls += 1
-    yield { type: 'block-start', index: 0, blockType: 'text' }
-    yield { type: 'text-delta', index: 0, text: 'LLM FALLBACK SUMMARY' }
-    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'LLM FALLBACK SUMMARY' } }
-    yield { type: 'finish', reason: { kind: 'stop' } }
-  },
-}), {
-  auto: false,
-  fallbackMode: 'llm',
-  endpoints: [{ provider: 'openai', model: 'gpt-5', baseUrl: `http://127.0.0.1:${failing.address().port}/v1`, apiKey: 'k', label: 'fake' }],
-  stateDir: dir,
-})
-const llmResult = await llmEngine.summarize(
-  { system: 'sys', tools: [], messages: longMessages },
-  fakeAgent('openai', 'gpt-5'),
-)
-assert.equal(llmResult.provider, 'openai')
-assert.equal(llmResult.model, 'gpt-5')
-assert.ok(llmResult.summary[0].text.includes('LLM FALLBACK SUMMARY'))
-assert.equal(llmResult.llmStreamCall, true)
-assert.equal(llmCalls, 1)
-console.log('OK: fallbackMode "llm" → remote failure → native LLM summarizer')
-
-// ── 7. legacy fallbackToLlm:false → instant, no LLM call ────────────────
-const legacyEngine = new RoutingCompactionEngine(stubCtx(), {
-  auto: false,
-  fallbackToLlm: false,
-  endpoints: [{ provider: 'openai', model: 'gpt-5', baseUrl: `http://127.0.0.1:${failing.address().port}/v1`, apiKey: 'k', label: 'fake' }],
-  stateDir: dir,
-})
-const legacy = await legacyEngine.summarize(
-  { system: 'sys', tools: [], messages: longMessages },
-  fakeAgent('openai', 'gpt-5'),
-)
-assert.equal(legacy.provider, 'instant')
-console.log('OK: legacy fallbackToLlm:false → instant (compat mapping)')
-
-// ── 8. invalid fallbackMode rejected at construction ────────────────────
-assert.throws(() => new RoutingCompactionEngine(stubCtx(), { auto: false, fallbackMode: 'bogus' }))
-console.log('OK: invalid fallbackMode rejected')
-
-server.close()
-failing.close()
-compactionOnly.close()
-await rm(dir, { recursive: true, force: true })
-console.log('ALL HYBRID TESTS PASSED')
+  const unrouted = {...owner,session:{...owner.session,requestHeader:()=>undefined}}
+  assert.equal((await configured.summarize(input,unrouted)).provider,'summary')
+  assert.equal((await configured.summarize(input,owner)).provider,'summary')
+  const startCalls = calls.length
+  const localMessages = nodes.map(node=>node.message)
+  const localOwner = {...owner,session:{...owner.session,events:nodes.map(node=>({seq:node.seq,type:'message',message:node.message}))}}
+  for (const [mode,provider] of [['blackhole','instant'],['ledger','ledger'],['index','index']]) {
+    engine.modeController.setMode(mode)
+    const result = await engine.summarize({tools:[],messages:localMessages},localOwner)
+    assert.equal(result.provider,provider)
+    assert.ok(result.summary[0].text.length>0)
+    assert.equal(calls.length,startCalls, 'local modes never call a model')
+  }
+  engine.modeController.setMode('native')
+  await engine.summarize(input,owner)
+  assert.equal(calls.length,startCalls+1)
+  for (const mode of ['native','blackhole','ledger','index']) {
+    engine.modeController.setMode(mode)
+    await assert.rejects(engine.summarize(input,owner,AbortSignal.abort(new Error('cancelled'))),/cancelled/)
+  }
+  assert.equal(calls.length,startCalls+1,'cancelled requests never reach either backend')
+  assert.throws(()=>new RoutingCompactionEngine(stubCtx(),{auto:false,unknownPolicy:1}),/Unknown/)
+  console.log('hybrid-smoke: PASS (native parity, legacy defaults, no remote, explicit target, three local modes, cancellation)')
+} finally {
+  globalThis.fetch=originalFetch
+  await rm(dir,{recursive:true,force:true})
+}

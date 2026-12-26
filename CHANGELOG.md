@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+- **The engine constructs on the 0.2.2 host again.** `RoutingCompactionEngine`
+  restated `static inject` as `['llm', 'tokenMeter', 'sessions']`, but a subclass
+  `static inject` replaces the base list instead of extending it, and 0.2.2's
+  `BasicCompactionEngine` registers its answered-route projection on
+  `ctx.sessionProjections` in the constructor. The missing service failed the
+  host row (`cannot get property "sessionProjections" without inject`), so
+  `compaction` never resolved, `blackhole-tools` and `blackhole-http` stayed
+  pending, and every `/blackhole-mode/*` request answered 404 while the settings
+  page still rendered. `sessionProjections` is now declared alongside the other
+  three services, and `tests/smoke-load.mjs` asserts it stays declared.
+- **The declared DSH floor rises to `>=0.2.2-rc.1`** (was `>=0.2.0-rc.2 <0.3.0`)
+  so the manifest matches what the engine injects: 0.2.0-rc.2's
+  `compaction-basic` has no `sessionProjections` service, so installing there
+  would leave the host row pending instead of failing loudly at install time.
+  `tests/package-engines.mjs` pins the floor.
+- **Development dependencies track the host again, and the tests that their API
+  changes touch are fixed at the seam.** `@deepseek-ai/*` moved from
+  `0.2.0-rc.2` to `0.2.3-alpha.4` (cordis `4.0.4` → `4.2.0-alpha.3`), so the
+  offline suites now run against the composition the host actually loads:
+  - `tests/compaction-context.mjs` gives every bare `Context` the
+    `sessionProjections` registry the official constructor reads, and its stub
+    returns the real handle shape (`stateOf`/`readerFor`/`dispose`) instead of a
+    bare disposer.
+  - `dsh-session-store` replaces `dsh-session` as the `sessions` provider, and
+    `smoke-load` composes it under that name.
+  - `dsh-tools` 0.2.3 resolves lookups through a root registry;
+    `tools-plugin` installs a `NativeToolRegistry`, as the host does.
+- **`preset-standard` is re-aligned with `dsh-web-app@0.2.3-alpha.4`.**
+  `tool-fs` no longer carries `applyPatch: false` (the official row has no
+  config), `skill-filesystem` restates `customSkillDirs`, `tool-subagent-control`
+  restates `interrupt: false`, and the rows `tool-cordis` and `tool-document`
+  are present again. `scripts/check-preset-baseline.mjs --asar <app.asar>` is
+  clean (33 plugin rows, 31 resolvable package references).
+- Default to the installed DSH `BasicCompactionEngine.summarize()` implementation,
+  including model policies, tool history, cancellation and the official prompt.
+- Replace fallback/remote/format controls with four explicit Settings choices:
+  native (default), blackhole, ledger and index. Old YAML routing fields and the
+  old runtime-mode.json do not opt an upgraded installation into local mode.
+- Share the persisted selection across engines in the same host. Recall registers
+  when a local mode is selected and unregisters on return to native; changing
+  between local formats keeps the existing registration.
+- Stop mounting Blackhole commands and remote Responses compaction/replay. The
+  old `/commands` package entry is inert so existing custom preset YAML loads.
+  DSH's own `/compact` command remains unchanged.
+- Add offline native-parity, mode migration, multi-registry lifecycle, persistence
+  rollback and HTTP tests to the standard check command.
+- Mount the Settings bridge on the host plane instead of inside `preset-standard`.
+  A profile that restates the preset as a whole (the documented way to override
+  one flag in `config.plugins`) replaces the compaction group wholesale and takes
+  the routes with it, so `GET /blackhole-mode/state` answered 404 while the page
+  still rendered. The host row is skipped on headless/SDK profiles that have no
+  `webServer`, and the process-wide mode controller keeps every preset engine on
+  the same selection.
+
 - **The default `blackhole` checkpoint spends its cap on content, not on
   routes.** A 12-round simulation (40 tool calls per round, cap 8,192) of the
   previous renderer: `* result N` rows were **50%** of the checkpoint, one

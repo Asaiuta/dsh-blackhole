@@ -102,7 +102,7 @@ for (const marker of [
 // constant, so a typo in `loading`/`write` would silently 404 one control while
 // the page still mounts. Check each leaf where it is spelled — either as a bare
 // argument (`call('state')`) or as a template suffix (`${ROUTE_PREFIX}/preview`).
-for (const leaf of ['state', 'format', 'chain', 'remote', 'preview']) {
+for (const leaf of ['state', 'mode', 'preview']) {
   const spelled = clientBundle.includes(`"${leaf}"`)
     || clientBundle.includes(`'${leaf}'`)
     || clientBundle.includes(`/${leaf}`)

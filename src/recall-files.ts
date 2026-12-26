@@ -11,6 +11,7 @@
 import type { BlackholeMessage } from './blackhole-summary.ts'
 import { capRecallOutput, MAX_RECALL_OUTPUT_BYTES } from './recall-output.ts'
 import { recallQueryTerms, recallRegexFromQuery } from './recall-regex.ts'
+import { forgeFileRequests, isForgeFileTool } from './forge-arguments.ts'
 
 export interface RecallFileOperation {
   readonly path: string
@@ -117,6 +118,11 @@ export function extractRecallFileOperations(message: BlackholeMessage): RecallFi
   const operations: RecallFileOperation[] = []
   for (const block of message.content ?? []) {
     if (block.type !== 'tool-call') continue
+    if (typeof block.name === 'string' && isForgeFileTool(block.name)) {
+      const args = parseArguments(block.arguments)
+      if (args) operations.push(...forgeFileRequests(block.name, args))
+      continue
+    }
     if (!isRecallFileMutationTool(block.name)) continue
     const args = parseArguments(block.arguments)
     if (args === undefined || !isContentBearing(args)) continue

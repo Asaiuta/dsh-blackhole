@@ -1,15 +1,7 @@
-/**
- * Configuration for the Responses-assisted compaction backend.
- *
- * @module dsh-blackhole/config
- */
+/** Official policy schema and local compiler budgets; old routing fields are inert. */
 import z from '@deepseek-ai/schemastery';
-/**
- * One Responses-capable endpoint, matched against the DSH provider route the
- * latest request ran on. A remote compaction v2 attempt is made only for
- * providers with a matching endpoint; everything else falls back to the
- * inherited native LLM summarizer.
- */
+import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic';
+/** Endpoint shape retained for standalone protocol utilities, not the mounted engine. */
 export interface ResponsesEndpointConfig {
     /**
      * DSH provider route key this endpoint serves (e.g. `openai`, `opencode`).
@@ -60,70 +52,13 @@ export interface ResolvedResponsesEndpoint extends Required<Omit<ResponsesEndpoi
     apiKey?: string;
     headers: Record<string, string>;
 }
-export declare const CompactionResponsesConfigSchema: z<any, any, "plain">;
-/** The plugin's validated config shape (schemastery keeps object fields optional by default). */
-export interface CompactionResponsesConfig {
-    thresholdRatio?: number;
-    retainRatio?: number;
-    retainTokens?: number;
-    summarizationProvider?: string;
-    summarizationModel?: string;
-    maxTokens?: number;
-    compactionRetries?: number;
-    maxOverflowRetries?: number;
-    modelPolicies?: Array<{
-        provider: string;
-        model: string;
-        thresholdRatio?: number;
-        retainRatio?: number;
-        retainTokens?: number;
-        summarizationProvider?: string;
-        summarizationModel?: string;
-        maxTokens?: number;
-        compactionRetries?: number;
-        maxOverflowRetries?: number;
-    }>;
-    auto?: boolean;
-    endpoints?: ResponsesEndpointConfig[];
-    timeoutMs?: number;
-    fallbackToLlm?: boolean;
-    stateDir?: string;
-    persistRemoteHistory?: boolean;
-    retainedMessageTokenBudget?: number;
-    /**
-     * The persisted random installation id sent as `x-codex-installation-id`;
-     * resolved lazily and written next to the state dir. Set to empty string to
-     * disable (equivalent to `sendIdentityHeaders: false` on every endpoint).
-     */
-    installationId?: string;
-}
 /** Normalize the baseUrl into the exact URL the request goes to. */
 export declare function responsesEndpointUrl(baseUrl: string): string;
-/**
- * Fallback chain after a remote Responses compaction v2 attempt fails.
- *
- * - `instant` (default): hand the shadowed region to the local deterministic
- *   VCC-style compiler (zero model calls, near-lossless `(seq N)` pointers);
- * - `instant-then-llm`: try the local compiler first, then the native one-shot
- *   LLM summarizer if even the compiler fails (it should not);
- * - `llm`: legacy behavior — go straight to the native one-shot LLM summarizer.
- */
+/** Legacy YAML values accepted during upgrade; they no longer select a backend. */
 export type CompactionFallbackMode = 'instant' | 'instant-then-llm' | 'llm';
-/**
- * Checkpoint body format. Orthogonal to {@link CompactionFallbackMode}: the
- * fallback chain decides *which backend* produces the checkpoint, this decides
- * *what the checkpoint looks like*.
- *
- * - `blackhole` (default): compiled VCC entries with `(seq N)` recovery
- *   pointers — keeps prose, drops verbatim paths;
- * - `ledger`: verbatim P/F/C atoms + a write timeline — keeps verbatim paths
- *   and failure lines, drops all prose (no "why");
- * - `index`: one `#seq` row per tool result + verbatim failure lines + quoted
- *   user instructions — every result stays reachable through `recall #N`
- *   without copying any tool output, and no prose is kept.
- */
+/** The three local compilers; native mode delegates to the official engine. */
 export type CheckpointFormat = 'blackhole' | 'ledger' | 'index';
-/** Every valid checkpoint format, for parsing command input. */
+/** Every local checkpoint format. */
 export declare const CHECKPOINT_FORMATS: readonly CheckpointFormat[];
 /** Compiler knobs for the deterministic VCC-style branch. */
 export interface CompilerCompactionConfig {
@@ -164,26 +99,20 @@ export interface CompilerCompactionConfig {
     /** Max tool one-liners per assistant turn; 0 = unlimited. Default 8. */
     toolsPerTurn?: number;
 }
-/**
- * Hybrid routing knobs over {@link CompactionResponsesConfig}.
- *
- * A matched Responses endpoint always takes the remote path first; the
- * fallback chain then depends on {@link CompactionFallbackMode}. Targets with
- * no matching endpoint always take the local deterministic compiler path.
- */
-export interface HybridCompactionConfig extends CompactionResponsesConfig, CompilerCompactionConfig {
-    /**
-     * Fallback chain after a remote attempt fails (see {@link CompactionFallbackMode}).
-     * Default `instant`. The legacy `fallbackToLlm` boolean maps on top:
-     * an explicit `fallbackToLlm: false` forces `instant` even when this is unset.
-     */
+/** Local budgets plus official policy fields. Old routing fields are accepted but inert. */
+export interface HybridCompactionConfig extends BasicCompactionConfig, CompilerCompactionConfig {
+    stateDir?: string;
+    /** @deprecated Select a mode explicitly in Settings. */
     fallbackMode?: CompactionFallbackMode;
-    /**
-     * Checkpoint body format (see {@link CheckpointFormat}). Default `blackhole`.
-     * Runtime-switchable via `/blackhole-mode format <blackhole|ledger|index>`, with
-     * an optional per-session override (`/blackhole-mode format index session`).
-     */
+    /** @deprecated Select a mode explicitly in Settings. */
     format?: CheckpointFormat;
+    /** @deprecated Remote Responses compaction is no longer mounted. */
+    endpoints?: ResponsesEndpointConfig[];
+    timeoutMs?: number;
+    fallbackToLlm?: boolean;
+    persistRemoteHistory?: boolean;
+    retainedMessageTokenBudget?: number;
+    installationId?: string;
     /** Token budget for the ledger fact section (P/F/C). Default 600. */
     ledgerBudget?: number;
     /** Token budget for the ledger write timeline. Default 400. */
@@ -203,7 +132,9 @@ export interface HybridCompactionConfig extends CompactionResponsesConfig, Compi
     failChars?: number;
     requirementChars?: number;
 }
-/** Endpoints + base policy + hybrid routing + local compiler knobs. */
+/** Reuse the installed DSH schema so new official policies do not silently disappear. */
 export declare const HybridCompactionConfigSchema: z<any, any, "plain">;
 /** Resolve and validate the endpoint list once at construction. */
 export declare function resolveEndpoints(endpoints: ResponsesEndpointConfig[] | undefined): ResolvedResponsesEndpoint[];
+/** Only fields owned by the installed official backend reach its strict constructor. */
+export declare function resolveBasicConfig(config: HybridCompactionConfig): BasicCompactionConfig;

@@ -1,53 +1,17 @@
-/**
- * The hybrid routing compaction engine: dual-pipeline on one seam.
- *
- * DSH mounts exactly one compaction engine per context, so the dual pipeline
- * lives INSIDE this engine's `summarize()` hook:
- *
- *   1. Resolve the routed provider/model (durable request header first,
- *      agent options second).
- *   2. If a configured Responses endpoint serves that target — the official
- *      remote path: Responses compaction v2, exactly like the legacy engine,
- *      with the persisted opaque replacement history.
- *   3. On ANY remote failure (no endpoint, missing key, timeout, protocol
- *      error, non-shrinking result) the fallback chain resumes:
- *        - `instant` (default): a local deterministic VCC-style compiler
- *          (zero LLM calls, near-lossless `(seq N)` pointers back into the
- *          durable session log);
- *        - `instant-then-llm`: the compiler, and only if even it fails, the
- *          native one-shot LLM summarizer;
- *        - `llm`: legacy behavior — straight to the native LLM summarizer.
- *   4. Targets with NO matching endpoint never touch the network: they go
- *      straight to the local compiler (or, in `llm` mode, the native LLM).
- *
- * The compiler resolves REAL durable seqs by matching each flattened message
- * `id` (a UUID assigned by `dsh-llm::createMessage`) against the session
- * event log, so every `(seq N)` / `-> result M` pointer stays valid for a
- * recall tool mounted next to this engine.
- *
- * @module dsh-blackhole/hybrid
- */
-
+/** Official DSH compaction by default; three local compilers are explicit opt-ins. */
 import { Context } from '@deepseek-ai/cordis'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import type { LlmCallConfig, Message } from '@deepseek-ai/dsh-llm'
+import type { Message } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { CHECKPOINT_FORMATS, resolveEndpoints, HybridCompactionConfigSchema } from './config.ts'
-import type { CheckpointFormat, HybridCompactionConfig, ResolvedResponsesEndpoint } from './config.ts'
-import { RemoteCompactionStateStore } from './remote-state.ts'
-import { buildRemoteCompactionSummaryText, callResponsesCompactionV2, dshMessagesToResponseItems, toolSchemasToResponseTools } from './responses-v2.ts'
-import {
-  conversationTarget, globMatch, defaultStateDir, resolveInstallationId,
-  summarizeWithLlm,
-} from './engine-shared.ts'
+import { HybridCompactionConfigSchema, resolveBasicConfig } from './config.ts'
+import type { HybridCompactionConfig } from './config.ts'
 import type { SummarizationInput, SummaryResult } from './engine-shared.ts'
 import {
   compileInstantRegion, compileNoisePatterns, DEFAULT_INSTANT_OPTIONS,
-  isCheckpointSource,
-  DEFAULT_NOISE_PATTERNS, DEFAULT_TOOL_KEY_FIELDS, DEFAULT_ARG_TOOLS,
-  estimateMessagesTokens, joinInstantEntries,
+  isCheckpointSource, DEFAULT_NOISE_PATTERNS, DEFAULT_TOOL_KEY_FIELDS,
+  estimateMessagesTokens, estimateEntryTokens,
 } from './instant.ts'
-import type { InstantCompileOptions, InstantStats, RawMessage } from './instant.ts'
+import type { InstantCompileOptions, RawMessage } from './instant.ts'
 import { compileBlackholeSummary, previousCheckpointSummary } from './blackhole-summary.ts'
 import type { BlackholeMessage } from './blackhole-summary.ts'
 import { DEFAULT_INDEX_OPTIONS, autoIndexOptions, renderIndexCheckpoint } from './index-format.ts'
@@ -56,35 +20,13 @@ import { DEFAULT_LEDGER_OPTIONS, renderLedger } from './ledger.ts'
 import type { ResolvedLedgerOptions } from './ledger.ts'
 import { renderPreview as renderModePreview } from './preview.ts'
 import type { ModePreview } from './preview.ts'
-import type { RecallEvent } from './recall.ts'
 import { deriveSessionMessage, readSessionEvents } from './session-access.ts'
 import type { SessionEventSource } from './session-access.ts'
-import {
-  clearRuntimeModeOverride,
-  loadRuntimeModeOverride,
-  saveRuntimeModeOverride,
-} from './mode-command.ts'
-import type { BlackholeModeController } from './mode-command.ts'
+import { getModeController } from './runtime-mode.ts'
+import type { BlackholeModeController } from './runtime-mode.ts'
+import { prepareForgeEvidence, stripForgeEvidence } from './forge-evidence.ts'
 
-const FALLBACK_MODES = new Set(['instant', 'instant-then-llm', 'llm'])
-
-/** Compiled-region stats without the framing overhead of the type. */
-export interface HybridCompiledSummary {
-  summary: Message['content']
-  provider: string
-  model: string
-  stats: InstantStats
-  capped: boolean
-  shadowedTokens: number
-}
-
-/**
- * Build the id → durable seq map of a session by scanning its event log the
- * same way the official surface does (`deriveEventMessage`). Every stored
- * message answers by id, so the flattened shadowed region's messages resolve
- * to their real log positions. Accepts both the runtime `Session`
- * (`snapshotEvents()`) and test fakes (a plain `events` array).
- */
+/** Resolve compiler pointers against the durable log, never transient array offsets. */
 export function resolveRegionSeqs(
   session: SessionEventSource,
   messages: readonly Message[],
@@ -100,146 +42,75 @@ export function resolveRegionSeqs(
   return messages.map((message) => idToSeq.get(message.id) ?? -1)
 }
 
-/**
- * The hybrid routing engine.
- *
- * Same service identity as the official backend (`compaction`); the bundle
- * patch re-points the `compaction-basic` row at this package, so the loader
- * mounts exactly one engine.
- */
-export class RoutingCompactionEngine extends BasicCompactionEngine {
-  static inject = ['llm', 'tokenMeter', 'sessions']
+function currentGoalFromSession(session: SessionEventSource): string | null | undefined {
+  const states = new Map<string, { objective: string; phase: string; seq: number }>()
+  let recognized = false
+  for (const [index, event] of readSessionEvents(session).entries()) {
+    if (event.type !== 'goal/change' || typeof event.data !== 'object' || event.data === null) continue
+    const data = event.data as { goal?: unknown }
+    if (typeof data.goal !== 'object' || data.goal === null) continue
+    const goal = data.goal as { id?: unknown; objective?: unknown; phase?: unknown }
+    if (typeof goal.id !== 'string' || typeof goal.objective !== 'string' || typeof goal.phase !== 'string') continue
+    recognized = true
+    states.set(goal.id, {
+      objective: goal.objective.trim(),
+      phase: goal.phase,
+      seq: typeof event.seq === 'number' ? event.seq : index,
+    })
+  }
+  if (!recognized) return undefined
+  return [...states.values()]
+    .filter((goal) => goal.objective && ['active', 'paused', 'blocked'].includes(goal.phase))
+    .sort((left, right) => right.seq - left.seq)[0]?.objective ?? null
+}
 
+/** Keeps DSH's policy, transaction, replay and overflow machinery unchanged. */
+export class RoutingCompactionEngine extends BasicCompactionEngine {
+  /**
+   * Restates every service the official engine's constructor reads — a subclass
+   * `static inject` replaces the base list instead of extending it. 0.2.2's
+   * `BasicCompactionEngine` registers an answered-route projection on
+   * `ctx.sessionProjections` before anything else runs, so that service has to
+   * be listed here too; omitting it fails the host row at construction and the
+   * settings routes never mount.
+   */
+  static inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections']
   static Config = HybridCompactionConfigSchema
 
-  /** Validated endpoint registry. */
-  readonly endpoints: ResolvedResponsesEndpoint[]
-  /** Optional per-session artifact store. */
-  readonly state: RemoteCompactionStateStore | undefined
-  /** The plugin's own validated config (base fields live in `this.config`). */
-  protected readonly options: HybridCompactionConfig
-  /** Effective fallback chain: config default with any persisted runtime override applied. */
-  private fallbackMode: 'instant' | 'instant-then-llm' | 'llm'
-  /** Config-resolved fallback chain (what `/blackhole-mode reset` restores). */
-  private readonly configFallbackMode: 'instant' | 'instant-then-llm' | 'llm'
-  /**
-   * Checkpoint body format: `blackhole` (VCC entries + `(seq N)` pointers),
-   * `ledger` (verbatim P/F/C/W atoms) or `index` (one `#seq` row per tool
-   * result + verbatim diagnostics). Orthogonal to the fallback chain.
-   */
-  private format: CheckpointFormat = 'blackhole'
-  /** Config-resolved format (what `/blackhole-mode reset` restores). */
-  private readonly configFormat: CheckpointFormat = 'blackhole'
-  /** Budgets for the ledger format. */
-  private readonly ledgerOptions: ResolvedLedgerOptions
-  /** Budgets for the index format. */
-  private readonly indexOptions: ResolvedIndexOptions = DEFAULT_INDEX_OPTIONS
-  /** Per-session format override, keyed by session id; empty = follow `format`. */
-  private readonly sessionFormats = new Map<string, CheckpointFormat>()
-  /** Remote Responses gate; `/blackhole-mode remote off` closes it, persistently. */
-  private remoteEnabled = true
-  /** Directory the sticky `/blackhole-mode` override file lives in, if resolvable. */
-  private readonly modeStateDir: string | undefined
-  /** Public controller seam the `blackhole-commands` plugin reads via `ctx.compaction`. */
   readonly modeController: BlackholeModeController
-  /** Compiled local-compiler options. */
+  protected readonly options: HybridCompactionConfig
+  private readonly ledgerOptions: ResolvedLedgerOptions
+  private readonly indexOptions: ResolvedIndexOptions
   private readonly compiler: InstantCompileOptions & { noisePatterns: RegExp[] }
-  /** Persisted Codex-style installation id, resolved lazily. */
-  private installationId: string | undefined
+  private readonly compileMaxTokens: number
+  private readonly checkpointScale: number
+  private readonly checkpointCap: number
 
   constructor(ctx: Context, config: HybridCompactionConfig = {}) {
-    // The inherited resolveConfig() rejects unknown keys, so hand it only the
-    // base policy fields and keep every plugin-specific knob aside.
-    const {
-      endpoints, timeoutMs, fallbackToLlm, stateDir, persistRemoteHistory,
-      retainedMessageTokenBudget, fallbackMode, compileMaxTokens, checkpointScale,
-      checkpointCap, textTokens, userTextTokens, toolCallTokens, includeReasoning,
-      stripNoiseXml, noisePatterns, toolKeyFields, toolArgTools, hideTools,
-      toolErrorChars, bashCap, collapseSkills, stripSelfTalk, mergeToolLines,
-      toolsPerTurn,
-      format, ledgerBudget, ledgerTimelineBudget, ledgerAtomChars, ledgerAnchors, ledgerKBudget,
-      indexBudget, diagnosticsBudget, requirementBudget, requirementCount, failChars, requirementChars,
-      ...baseConfig
-    } = config
-    super(ctx, baseConfig)
+    super(ctx, resolveBasicConfig(config))
     this.options = config
-
-    this.endpoints = resolveEndpoints(endpoints)
-    const resolvedStateDir = persistRemoteHistory !== false
-      ? (stateDir?.trim() || defaultStateDir())
-      : undefined
-    this.state = resolvedStateDir !== undefined
-      ? new RemoteCompactionStateStore(resolvedStateDir)
-      : undefined
-    // The sticky /blackhole-mode override file lives in the same plugin state
-    // tree as the remote replacement history, but resolves independently of
-    // persistRemoteHistory so runtime switching keeps working when that's off.
-    this.modeStateDir = stateDir?.trim() || defaultStateDir()
-    if (this.state !== undefined) {
-      // Adapter-facing bridge.  The DSH request seam is immutable, so a
-      // Responses adapter can opt in by resolving this service and calling
-      // `prepareInput()` before it serializes an ordinary turn.
-      ctx.provide('responsesCompactionReplay', this.state)
-    }
-    this.installationId = config.installationId !== undefined
-      ? (config.installationId.trim() || undefined)
-      : (resolvedStateDir !== undefined ? resolveInstallationId(resolvedStateDir) : undefined)
-
-    // Legacy boolean maps on top of the explicit mode: fallbackToLlm:false
-    // always means «instant»; a bare true behaves like the default.
-    const explicit = fallbackMode?.trim()
-    if (explicit !== undefined && explicit.length > 0 && !FALLBACK_MODES.has(explicit)) {
-      throw new Error(
-        `fallbackMode must be one of "instant", "instant-then-llm", "llm"; got ${JSON.stringify(explicit)}`,
-      )
-    }
-    this.fallbackMode = explicit !== undefined && explicit.length > 0
-      ? (explicit as 'instant' | 'instant-then-llm' | 'llm')
-      : (fallbackToLlm === false ? 'instant' : 'instant')
-    this.configFallbackMode = this.fallbackMode
-
-    // Checkpoint format is a separate axis from the fallback chain: it decides
-    // the shape of the body, not which backend writes it.
-    const explicitFormat = format?.trim()
-    if (explicitFormat !== undefined && explicitFormat.length > 0
-      && !(CHECKPOINT_FORMATS as readonly string[]).includes(explicitFormat)) {
-      throw new Error(
-        `format must be one of ${CHECKPOINT_FORMATS.join(', ')}; got ${JSON.stringify(explicitFormat)}`,
-      )
-    }
-    this.format = explicitFormat !== undefined && explicitFormat.length > 0
-      ? (explicitFormat as CheckpointFormat)
-      : 'blackhole'
-    this.configFormat = this.format
+    this.modeController = getModeController(config.stateDir)
+    const {
+      compileMaxTokens, checkpointScale, checkpointCap, textTokens, userTextTokens,
+      toolCallTokens, includeReasoning, stripNoiseXml, noisePatterns, toolKeyFields,
+      toolArgTools, hideTools, toolErrorChars, bashCap, collapseSkills, stripSelfTalk,
+      mergeToolLines, toolsPerTurn,
+    } = config
     this.ledgerOptions = {
-      ledgerBudget: ledgerBudget ?? DEFAULT_LEDGER_OPTIONS.ledgerBudget,
-      timelineBudget: ledgerTimelineBudget ?? DEFAULT_LEDGER_OPTIONS.timelineBudget,
-      atomChars: ledgerAtomChars ?? DEFAULT_LEDGER_OPTIONS.atomChars,
-      anchors: ledgerAnchors ?? DEFAULT_LEDGER_OPTIONS.anchors,
-      kBudget: ledgerKBudget ?? DEFAULT_LEDGER_OPTIONS.kBudget,
+      ledgerBudget: config.ledgerBudget ?? DEFAULT_LEDGER_OPTIONS.ledgerBudget,
+      timelineBudget: config.ledgerTimelineBudget ?? DEFAULT_LEDGER_OPTIONS.timelineBudget,
+      atomChars: config.ledgerAtomChars ?? DEFAULT_LEDGER_OPTIONS.atomChars,
+      anchors: config.ledgerAnchors ?? DEFAULT_LEDGER_OPTIONS.anchors,
+      kBudget: config.ledgerKBudget ?? DEFAULT_LEDGER_OPTIONS.kBudget,
     }
     this.indexOptions = {
-      indexBudget: indexBudget ?? DEFAULT_INDEX_OPTIONS.indexBudget,
-      diagnosticsBudget: diagnosticsBudget ?? DEFAULT_INDEX_OPTIONS.diagnosticsBudget,
-      requirementBudget: requirementBudget ?? DEFAULT_INDEX_OPTIONS.requirementBudget,
-      requirementCount: requirementCount ?? DEFAULT_INDEX_OPTIONS.requirementCount,
-      failChars: failChars ?? DEFAULT_INDEX_OPTIONS.failChars,
-      requirementChars: requirementChars ?? DEFAULT_INDEX_OPTIONS.requirementChars,
+      indexBudget: config.indexBudget ?? DEFAULT_INDEX_OPTIONS.indexBudget,
+      diagnosticsBudget: config.diagnosticsBudget ?? DEFAULT_INDEX_OPTIONS.diagnosticsBudget,
+      requirementBudget: config.requirementBudget ?? DEFAULT_INDEX_OPTIONS.requirementBudget,
+      requirementCount: config.requirementCount ?? DEFAULT_INDEX_OPTIONS.requirementCount,
+      failChars: config.failChars ?? DEFAULT_INDEX_OPTIONS.failChars,
+      requirementChars: config.requirementChars ?? DEFAULT_INDEX_OPTIONS.requirementChars,
     }
-    // Re-apply the sticky runtime override (if any) over the config defaults;
-    // a corrupt or foreign file is ignored, config remains the durable truth.
-    const modeOverride = loadRuntimeModeOverride(this.modeStateDir)
-    if (modeOverride?.fallbackMode !== undefined) this.fallbackMode = modeOverride.fallbackMode
-    if (modeOverride?.remoteEnabled !== undefined) this.remoteEnabled = modeOverride.remoteEnabled
-    if (modeOverride?.format !== undefined) this.format = modeOverride.format
-    if (modeOverride?.sessionFormats !== undefined) {
-      for (const [sessionId, value] of Object.entries(modeOverride.sessionFormats)) {
-        if ((CHECKPOINT_FORMATS as readonly string[]).includes(value)) {
-          this.sessionFormats.set(sessionId, value as CheckpointFormat)
-        }
-      }
-    }
-
     const noiseList = noisePatterns !== undefined && noisePatterns.length > 0
       ? noisePatterns : DEFAULT_NOISE_PATTERNS
     this.compiler = {
@@ -267,253 +138,38 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     this.checkpointScale = checkpointScale ?? 0.1
     this.checkpointCap = checkpointCap ?? 65536
 
-    // The /blackhole-mode controller: the only mutable seam over the engine's
-    // runtime-switchable state (fallback chain + remote gate). Every switch
-    // persists into the plugin state dir and is re-applied on the next DSH
-    // start; config files remain the durable source of defaults. Public on
-    // purpose: the `blackhole-commands` plugin reads it through
-    // `ctx.compaction.modeController` to wire the user-facing command.
-    this.modeController = {
-      getFallbackMode: () => this.fallbackMode,
-      getFallbackModeDefault: () => this.configFallbackMode,
-      setFallbackMode: (mode) => {
-        if (!FALLBACK_MODES.has(mode)) throw new Error(`invalid fallback mode: ${mode}`)
-        this.fallbackMode = mode
-        this.persistModeOverride()
-      },
-      isRemoteEnabled: () => this.remoteEnabled,
-      isRemoteEnabledDefault: () => true,
-      setRemoteEnabled: (enabled) => {
-        this.remoteEnabled = enabled
-        this.persistModeOverride()
-      },
-      getFormat: (sessionId) =>
-        (sessionId !== undefined ? this.sessionFormats.get(sessionId) : undefined) ?? this.format,
-      getFormatDefault: () => this.configFormat,
-      setFormat: (format, sessionId) => {
-        if (format !== undefined && !(CHECKPOINT_FORMATS as readonly string[]).includes(format)) {
-          throw new Error(`invalid checkpoint format: ${format}`)
-        }
-        if (sessionId !== undefined) {
-          if (format === undefined) this.sessionFormats.delete(sessionId)
-          else this.sessionFormats.set(sessionId, format)
-        } else {
-          this.format = format ?? this.configFormat
-        }
-        this.persistModeOverride()
-      },
-      listSessionFormats: () => Object.fromEntries(this.sessionFormats),
-      resetRuntimeMode: () => {
-        clearRuntimeModeOverride(this.modeStateDir)
-        this.fallbackMode = this.configFallbackMode
-        this.remoteEnabled = true
-        this.format = this.configFormat
-        this.sessionFormats.clear()
-      },
-      describeEndpoints: () => this.describeEndpoints(),
-    }
-    // Recall registration belongs to the tools plugin on both planes. The
-    // engine must not also register into an inherited preset tool scope.
-  }
-
-  /** Token floor for the compiled checkpoint (scaled by the shadowed size). */
-  private readonly compileMaxTokens: number
-  /** Checkpoint cap = max(compileMaxTokens, shadowed x scale), ceilinged at checkpointCap. */
-  private readonly checkpointScale: number
-  /** Hard ceiling for the compiled checkpoint. */
-  private readonly checkpointCap: number
-
-  /** Pick the endpoint serving this provider/model, exact provider first. */
-  protected matchEndpoint(target: Pick<LlmCallConfig, 'provider' | 'model'>): ResolvedResponsesEndpoint | undefined {
-    const exact = this.endpoints.filter((endpoint) => endpoint.provider === target.provider)
-    const wildcard = this.endpoints.filter((endpoint) => endpoint.provider === '*')
-    for (const endpoint of [...exact, ...wildcard]) {
-      if (globMatch(endpoint.model, target.model)) return endpoint
-    }
-    return undefined
-  }
-
-  /** One-line description of the configured remote endpoints (for /blackhole-mode). */
-  private describeEndpoints(): string {
-    if (this.endpoints.length === 0) return 'no endpoints configured'
-    return this.endpoints
-      .map((endpoint) => `${endpoint.provider}/${endpoint.model} → ${endpoint.label}`)
-      .join(', ')
-  }
-
-  /** Best-effort persist of the sticky /blackhole-mode override. */
-  private persistModeOverride(): void {
-    const saved = saveRuntimeModeOverride(this.modeStateDir, {
-      fallbackMode: this.fallbackMode,
-      remoteEnabled: this.remoteEnabled,
-      format: this.format,
-      sessionFormats: this.sessionFormats.size > 0
-        ? Object.fromEntries(this.sessionFormats)
-        : undefined,
-    })
-    if (!saved) {
-      this.ctx.logger.warn(
-        'dsh-blackhole: runtime mode override could not be persisted; it resets on the next DSH start',
-      )
-    }
   }
 
   protected async summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult> {
     signal?.throwIfAborted()
-    // The ledger and index formats are *formats*, not backends: they never call
-    // a model, so they short-circuit both the remote gate and the fallback chain.
-    // The recall tool stays registered either way, which is what keeps the
-    // "why did we choose X" question answerable from the session log.
-    const format = this.resolveFormat(agent)
-    if (format === 'ledger' || format === 'index') await this.state?.remove(agent.id)
-    if (format === 'ledger') {
-      return this.ledgerSummarize(input, agent, signal)
-    }
-    if (format === 'index') {
-      return this.indexSummarize(input, agent, signal)
-    }
-
-    const target = conversationTarget(agent)
-
-    // No route info → local compiler (it needs no provider).
-    if (target === undefined) {
-      await this.state?.remove(agent.id)
-      return this.instantSummarize(input, agent)
-    }
-    // Remote path only when the runtime gate is open and a configured
-    // endpoint serves this provider/model.
-    const endpoint = this.remoteEnabled ? this.matchEndpoint(target) : undefined
-    if (endpoint !== undefined) {
-      const apiKey = endpoint.apiKey ?? (process.env[endpoint.apiKeyEnv] ?? '')
-      if (apiKey.length === 0) {
-        this.ctx.logger.warn(
-          `hybrid compaction: endpoint ${endpoint.label} matched provider ${target.provider}/${target.model} ` +
-          `but no API key found (${endpoint.apiKeyEnv}); using the local compiler`,
-        )
-      } else {
-        const attempt = await this.remoteSummarize({ endpoint, apiKey, target, input, agent, signal })
-        if (attempt !== undefined) return attempt
-      }
-    }
-
-    // Any local/LLM checkpoint supersedes the last provider-native window.
-    // Leaving it on disk would let a later same-provider turn replay history
-    // from before this fallback compaction and silently skip the new checkpoint.
-    await this.state?.remove(agent.id)
-
-    // Fallback chain after a remote failure (or a never-attempted remote).
-    switch (this.fallbackMode) {
-      case 'llm':
-        return this.llmSummarize(input, agent, signal)
-      case 'instant-then-llm': {
-        try {
-          return await this.instantSummarize(input, agent)
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          this.ctx.logger.warn(`hybrid compaction: local compiler failed (${message}); using the native LLM summarizer`)
-          return this.llmSummarize(input, agent, signal)
-        }
-      }
-      default:
-        return this.instantSummarize(input, agent)
-    }
-  }
-
-  /** One remote compaction attempt; `undefined` means "fall back". */
-  protected async remoteSummarize(params: {
-    endpoint: ResolvedResponsesEndpoint
-    apiKey: string
-    target: Pick<LlmCallConfig, 'provider' | 'model'>
-    input: SummarizationInput
-    agent: Agent
-    signal?: AbortSignal
-  }): Promise<SummaryResult | undefined> {
-    const { endpoint, apiKey, target, input, agent, signal } = params
-    try {
-      // If an earlier remote checkpoint belongs to this exact target, carry
-      // its opaque replacement window forward and append only the current
-      // trailing surface.  This is the compaction-side replay path; a normal
-      // conversation turn still requires the provider adapter bridge exposed
-      // by RemoteCompactionStateStore.prepareInput().
-      const items = await this.state?.prepareInput({
-        sessionId: agent.id,
-        provider: target.provider,
-        model: target.model,
-        trailingMessages: input.messages,
-        endpoint: this.responsesUrl(endpoint.baseUrl),
-      }) ?? dshMessagesToResponseItems(input.messages)
-      const result = await callResponsesCompactionV2({
-        endpoint,
-        apiKey,
-        provider: target.provider,
-        model: target.model,
-        input: items,
-        instructions: input.system,
-        tools: toolSchemasToResponseTools(input.tools ?? []),
-        sessionId: agent.id,
-        signal,
-        timeoutMs: this.options.timeoutMs ?? 120000,
-        retainedMessageTokenBudget: this.options.retainedMessageTokenBudget ?? 20000,
-        installationId: this.options.installationId ?? this.installationId,
-      })
-
-      const summaryText = result.summaryText.length > 0
-        ? result.summaryText
-        : buildRemoteCompactionSummaryText({
-          provider: target.provider,
-          model: target.model,
-          endpoint: endpoint.label,
-        })
-
-      await this.state?.save({
-        sessionId: agent.id,
-        replacedAt: new Date().toISOString(),
-        provider: target.provider,
-        model: target.model,
-        endpoint: this.responsesUrl(endpoint.baseUrl),
-        summaryText,
-        replacementHistory: result.replacementHistory,
-        details: result.details,
-      })
-
-      this.ctx.logger.info(
-        `hybrid compaction: remote summary for ${target.provider}/${target.model} via ${endpoint.label} ` +
-        `(${summaryText.length} chars, ${result.replacementHistory.length} replacement items)`,
-      )
-      return {
-        summary: [{ type: 'text', text: summaryText }],
-        provider: endpoint.label,
-        model: target.model,
-        usage: result.usage,
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.ctx.logger.warn(
-        `hybrid compaction: remote attempt failed for ${endpoint.label} (${message}); falling back`,
-      )
-      return undefined
-    }
-  }
-
-  private responsesUrl(baseUrl: string): string {
-    const trimmed = baseUrl.trim().replace(/\/+$/, '')
-    if (trimmed.endsWith('/responses')) return trimmed
-    if (trimmed.endsWith('/v1')) return `${trimmed}/responses`
-    if (trimmed.endsWith('/codex')) return `${trimmed}/responses`
-    return `${trimmed}/v1/responses`
-  }
-
-  /** Checkpoint format in effect for this agent (session override wins). */
-  protected resolveFormat(agent: Agent): CheckpointFormat {
-    const sessionId = (agent as unknown as { session?: { id?: string } }).session?.id
-    return (sessionId !== undefined ? this.sessionFormats.get(sessionId) : undefined) ?? this.format
+    const mode = this.modeController.getMode()
+    if (mode === 'native') return super.summarize(input, agent, signal)
+    const messages = [...input.messages] as unknown as BlackholeMessage[]
+    const budgetMessages = mode === 'blackhole' ? messages.filter(message => !isCheckpointSource(message.source)) : messages
+    const cap = this.localCheckpointCap(estimateMessagesTokens(budgetMessages as RawMessage[]))
+    const evidence = prepareForgeEvidence(readSessionEvents(agent.session), messages, cap)
+    // Remove only our own carried section, then use one reservation for every
+    // local format. The original durable messages are never changed.
+    const localInput = { ...input, messages: input.messages.map(message => isCheckpointSource(message.source)
+      ? { ...message, content: message.content.map(block => block.type === 'text'
+        ? { ...block, text: stripForgeEvidence(block.text) } : block) } : message) }
+    const budget = cap - evidence.tokens
+    const result = mode === 'blackhole' ? this.instantSummarize(localInput, agent, budget)
+      : mode === 'ledger' ? this.ledgerSummarize(localInput, agent, signal, budget)
+      : this.indexSummarize(localInput, agent, signal, budget)
+    if (!evidence.text) return result
+    const text = [...result.summary.flatMap(block => block.type === 'text' ? [block.text] : []), evidence.text].join('\n\n')
+    if (estimateMessagesTokens([{ content: [{ type: 'text', text }] } as RawMessage]) + 64
+      >= estimateMessagesTokens(messages as RawMessage[])) throw new Error('Forge checkpoint does not shrink the shadowed region')
+    if (estimateEntryTokens(text) > cap) throw new Error('Forge checkpoint exceeds total token budget')
+    return { ...result, summary: [{ type: 'text', text }], rawOutput: [{ type: 'text', text }] }
   }
 
   /**
-   * Render both compression modes over the built-in sample region.
+   * Render all three local compression modes over the built-in sample region.
    *
    * The settings page shows this instead of describing the difference: the
-   * demo runs the same two renderers a real compaction runs, with the live
+   * demo runs the same local renderers a real compaction runs, with the live
    * compiler/ledger options, so it cannot advertise a format the engine no
    * longer emits. Read-only: no session, no storage, no network.
    */
@@ -541,6 +197,7 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     input: SummarizationInput,
     agent: Agent,
     signal?: AbortSignal,
+    budget?: number,
   ): SummaryResult {
     signal?.throwIfAborted()
     const session = agent.session
@@ -553,7 +210,7 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     // Ledgers accumulate: the superseded checkpoint's atoms are merged in, so a
     // second compaction does not silently drop the paths recorded by the first.
     const previous = previousCheckpointSummary([...input.messages] as unknown as BlackholeMessage[])
-    const ledger = renderLedger(nodes, { ...this.ledgerOptions, maxTokens: this.localCheckpointCap(shadowedTokens) }, previous)
+    const ledger = renderLedger(nodes, { ...this.ledgerOptions, maxTokens: budget ?? this.localCheckpointCap(shadowedTokens) }, previous)
     if (ledger.text.trim().length === 0) {
       throw new Error('ledger format produced no content for the shadowed region')
     }
@@ -598,6 +255,7 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     input: SummarizationInput,
     agent: Agent,
     signal?: AbortSignal,
+    budget?: number,
   ): SummaryResult {
     signal?.throwIfAborted()
     const session = agent.session
@@ -618,7 +276,7 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     const index = renderIndexCheckpoint(nodes, {
       ...this.indexOptions,
       ...autoIndexOptions(nodes, previous, { ...this.indexOptions, requirementCount: this.options.requirementCount }),
-      maxTokens: this.localCheckpointCap(shadowedTokens),
+      maxTokens: budget ?? this.localCheckpointCap(shadowedTokens),
     }, previous)
     if (index.text.trim().length === 0) {
       throw new Error('index format produced no content for the shadowed region')
@@ -654,7 +312,7 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
    * The local deterministic branch: compile the shadowed region with the
    * VCC-style compiler at zero LLM cost.
    */
-  protected instantSummarize(input: SummarizationInput, agent: Agent): SummaryResult {
+  protected instantSummarize(input: SummarizationInput, agent: Agent, budget?: number): SummaryResult {
     const session = agent.session
     const allSeqs = resolveRegionSeqs(session, [...input.messages])
     const allNodes = [...input.messages].map((message, index) => ({
@@ -669,7 +327,7 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     // region (as the ledger and index branches do). Measuring only the fresh
     // nodes rejects a small region compacted right after a large one.
     const regionTokens = estimateMessagesTokens(allNodes.map((node) => node.message))
-    const cap = Math.min(
+    const cap = budget ?? Math.min(
       this.checkpointCap,
       Math.max(this.compileMaxTokens, Math.floor(shadowedTokens * this.checkpointScale)),
     )
@@ -677,6 +335,7 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     const text = compileBlackholeSummary({
       messages: nodes.map((node) => node.message) as unknown as BlackholeMessage[],
       seqs,
+      activeGoal: currentGoalFromSession(session),
       previousSummary: previousCheckpointSummary(
         [...input.messages] as unknown as BlackholeMessage[],
       ),
@@ -714,8 +373,4 @@ export class RoutingCompactionEngine extends BasicCompactionEngine {
     return Math.min(this.checkpointCap, Math.max(this.compileMaxTokens, Math.floor(shadowedTokens * this.checkpointScale)))
   }
 
-  /** The native one-shot LLM branch (basic's summarizeWithLlm contract). */
-  protected llmSummarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult> {
-    return summarizeWithLlm(this.ctx, this.config, input, agent, signal)
-  }
 }

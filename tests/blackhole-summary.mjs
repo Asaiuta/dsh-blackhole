@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import {
+  compileInstantRegion,
+  DEFAULT_INSTANT_OPTIONS,
   compileBlackholeSummary,
+  estimateEntryTokens,
   previousCheckpointSummary,
 } from '../lib/index.js'
 
@@ -74,5 +77,66 @@ const transcriptOnly = compileBlackholeSummary({
 })
 assert.match(transcriptOnly, /A fresh assistant-only fact\./)
 console.log('OK: assistant-only fresh transcript survives checkpoint merge')
+
+const injected = [
+  { id: 'sys', role: 'system', source: { kind: 'system' }, content: [{ type: 'text', text: 'SYSTEM-PERSONA-ONLY' }] },
+  { id: 'instructions', role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: '禁止修改用户源码中的 tests。INJECTED-INSTRUCTIONS' }] },
+  { id: 'skills', role: 'user', source: { kind: 'skill-catalog' }, content: [{ type: 'text', text: 'SKILL-CATALOG-ONLY' }] },
+  { id: 'time', role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'TIME-CONTEXT-ONLY' }] },
+  { id: 'agent', role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text: 'Agent report: AGENT-CONTEXT-ONLY' }] },
+  { id: 'direct', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Implement the active parser task.' }] },
+]
+const injectedNodes = injected.map((message, seq) => ({ seq: seq + 20, message }))
+const injectedEntries = compileInstantRegion(injectedNodes, DEFAULT_INSTANT_OPTIONS, Number.MAX_SAFE_INTEGER)
+assert.ok(!injectedEntries.entries.some((entry) => /SYSTEM-PERSONA|INJECTED-INSTRUCTIONS|SKILL-CATALOG|TIME-CONTEXT/u.test(entry.text)),
+  'transient prompt material is omitted before entering the checkpoint history')
+assert.ok(injectedEntries.entries.some((entry) => entry.text.includes('[context]') && entry.text.includes('AGENT-CONTEXT-ONLY')),
+  'agent reports remain available as lower-priority context')
+const injectedSummary = compileBlackholeSummary({
+  messages: injected,
+  seqs: injectedNodes.map((node) => node.seq),
+  briefEntries: injectedEntries.entries,
+  maxTokens: 2_000,
+})
+assert.match(injectedSummary, /Implement the active parser task\./)
+assert.doesNotMatch(injectedSummary, /SYSTEM-PERSONA|INJECTED-INSTRUCTIONS|SKILL-CATALOG|TIME-CONTEXT/u)
+const injectedPreferences = injectedSummary.split('[User Preferences]\n')[1]?.split('\n\n---\n\n')[0] ?? ''
+assert.doesNotMatch(injectedPreferences, /禁止修改用户源码中的 tests|INJECTED-INSTRUCTIONS/u)
+console.log('OK: transient prompts are omitted and harness reports are not user instructions')
+
+const oldGoal = compileBlackholeSummary({
+  messages: [],
+  activeGoal: 'OLD-ACTIVE-GOAL: prove the initial abstraction.',
+  maxTokens: 2_000,
+})
+const nextGoal = compileBlackholeSummary({
+  messages: [],
+  previousSummary: oldGoal,
+  activeGoal: 'NEW-ACTIVE-GOAL: connect the production save path.',
+  maxTokens: 2_000,
+})
+const nextGoalSection = nextGoal.split('[Session Goal]\n')[1]?.split('\n\n---\n\n')[0] ?? ''
+assert.match(nextGoalSection, /NEW-ACTIVE-GOAL/u)
+assert.doesNotMatch(nextGoalSection, /OLD-ACTIVE-GOAL/u)
+assert.match(nextGoal, /\[previous goal\] OLD-ACTIVE-GOAL/u,
+  'a superseded goal moves to optional history rather than remaining active')
+console.log('OK: goal rollover replaces active state and demotes the prior goal')
+
+const eventHistory = Array.from({ length: 80 }, (_, index) => ({
+  seq: index + 100,
+  kind: 'text',
+  text: `[assistant] HIST-${index} ${'verified detail '.repeat(4)}(seq ${index + 100})`,
+}))
+const boundedHistory = compileBlackholeSummary({
+  messages: [],
+  activeGoal: 'ACTIVE-GOAL: keep the current proof objective.',
+  briefEntries: eventHistory,
+  maxTokens: 1_000,
+})
+assert.ok(estimateEntryTokens(boundedHistory) <= 1_000, 'task-aware history stays within the checkpoint budget')
+assert.match(boundedHistory, /HIST-79/u, 'the newest event detail survives')
+assert.doesNotMatch(boundedHistory, /HIST-0\s/u, 'old event detail is forgotten from the active checkpoint')
+assert.match(boundedHistory, /Omitted source:.*seq/u, 'forgotten details remain addressable through recall ranges')
+console.log('OK: active-task checkpoints cap carried event detail and preserve recall ranges')
 
 console.log('ALL BLACKHOLE SUMMARY TESTS PASSED')

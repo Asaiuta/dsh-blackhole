@@ -6,11 +6,12 @@
  */
 
 import {
-  SUMMARY_SECTION_TITLES, mergeSummaryAst, parseSummaryAst, renderSummaryAst, summaryHistoryFromEntries,
+  SUMMARY_SECTION_TITLES, boundSummaryHistory, mergeSummaryAst, parseSummaryAst, renderSummaryAst, summaryHistoryFromEntries,
   withSectionItems,
 } from './checkpoint-ast.ts'
 import { collectRequirementStates, foldRequirements, PREFERENCE_WORD_RE } from './requirements.ts'
 import type { Requirement } from './requirements.ts'
+import { isHarnessContextSource, isTransientContextSource } from './message-sources.ts'
 
 export interface BlackholeBlock {
   readonly type?: string
@@ -38,6 +39,7 @@ export interface BlackholeMessage {
 export type BlackholeBlockKind =
   | 'user'
   | 'assistant'
+  | 'context'
   | 'thinking'
   | 'tool-call'
   | 'tool-result'
@@ -58,6 +60,8 @@ export interface BlackholeSummaryInput {
   readonly messages: readonly BlackholeMessage[]
   readonly seqs?: readonly number[]
   readonly previousSummary?: string
+  /** Authoritative active task from durable goal/change events; null means none is active. */
+  readonly activeGoal?: string | null
   readonly briefTranscript?: string
   readonly briefEntries?: readonly { readonly seq: number; readonly text: string; readonly kind: string }[]
   readonly maxTokens?: number
@@ -172,6 +176,7 @@ export function normalizeBlackholeMessages(
     const source = message.source
     if (source?.kind === 'compact-checkpoint') return
     if (source?.kind === 'plugin' && source?.plugin === 'compact') return
+    if (message.role === 'system' || message.role === 'developer' || isTransientContextSource(source)) return
     const seq = seqs[messageIndex] ?? -1
     // rc.2 promotes tool results to first-class tool-role messages; the
     // legacy shape carries them as a leading `tool-result` user block below.
@@ -189,7 +194,8 @@ export function normalizeBlackholeMessages(
       })
       return
     }
-    const role = message.role === 'assistant' ? 'assistant' : 'user'
+    const role = message.role === 'assistant' ? 'assistant'
+      : isHarnessContextSource(source) ? 'context' : 'user'
     for (const block of message.content ?? []) {
       switch (block.type) {
         case 'text': {
@@ -232,9 +238,9 @@ export function normalizeBlackholeMessages(
           normalized.push({ kind: role, text: `[${block.type}]`, seq, messageIndex })
           break
         default:
-          if (role === 'user' && typeof block.text === 'string') {
+          if (role !== 'assistant' && typeof block.text === 'string') {
             const text = sanitize(block.text)
-            if (text) normalized.push({ kind: 'user', text, seq, messageIndex })
+            if (text) normalized.push({ kind: role, text, seq, messageIndex })
           }
           break
       }
@@ -434,8 +440,11 @@ const stripPreviousNoise = (text: string): string => text
 export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
   const normalized = filterBlackholeNoise(normalizeBlackholeMessages(input.messages, input.seqs), input.noisePatterns)
   const freshBrief = input.briefEntries !== undefined ? '' : input.briefTranscript?.trim() || renderBrief(normalized)
+  const goalItems = input.activeGoal === undefined
+    ? extractGoals(normalized)
+    : input.activeGoal === null || !input.activeGoal.trim() ? [] : [clip(input.activeGoal, 1200)]
   const fresh = [
-    section('Session Goal', extractGoals(normalized)),
+    section('Session Goal', goalItems),
     section('Files And Changes', extractFiles(normalized)),
     section('Commits', extractCommits(normalized)),
     section('Outstanding Context', extractOutstanding(normalized)),
@@ -462,10 +471,32 @@ export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
   const emptyFresh = freshAst.history.length === 0
     && SUMMARY_SECTION_TITLES.every((title) => freshAst.sections[title].length === 0)
   if (!input.previousSummary && emptyFresh) return ''
+  let previousForMerge = previous
+  if (input.activeGoal !== undefined) {
+    const priorGoal = previous.sections['Session Goal'].at(-1)
+    const currentGoal = input.activeGoal?.replace(/\s+/gu, ' ').trim().toLocaleLowerCase() || undefined
+    const priorText = priorGoal?.text.replace(SEQ_SUFFIX_RE, '').replace(/\s+/gu, ' ').trim().toLocaleLowerCase()
+    const retired = priorGoal !== undefined && priorText !== currentGoal
+      ? summaryHistoryFromEntries([{
+        seq: priorGoal.sourceSeqs.at(-1) ?? -1,
+        text: `[previous goal] ${clip(priorGoal.text.replace(SEQ_SUFFIX_RE, ''), 180)}`,
+        kind: 'text',
+      }]).map((item) => ({ ...item, mandatory: true }))
+      : []
+    previousForMerge = {
+      ...previous,
+      sections: { ...previous.sections, 'Session Goal': [] },
+      history: [...previous.history, ...retired],
+    }
+  }
   // The folded preference list already contains the carried items (minus the
   // revoked ones), so the previous section must not be merged back in.
-  const merged = mergeSummaryAst(withSectionItems(previous, 'User Preferences', []), freshAst)
-  return renderSummaryAst(merged, Math.max(64, input.maxTokens ?? 8192), BLACKHOLE_RECALL_NOTE)
+  const merged = mergeSummaryAst(withSectionItems(previousForMerge, 'User Preferences', []), freshAst)
+  const limit = Math.max(64, input.maxTokens ?? 8192)
+  const bounded = input.activeGoal === undefined
+    ? merged
+    : boundSummaryHistory(merged, Math.min(1024, Math.max(64, Math.floor(limit * 0.15))))
+  return renderSummaryAst(bounded, limit, BLACKHOLE_RECALL_NOTE)
 }
 
 /** Pull the latest previous compact checkpoint text from a DSH message list. */

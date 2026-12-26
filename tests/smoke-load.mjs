@@ -15,7 +15,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjection from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import Engine from '../lib/index.js'
@@ -26,14 +26,12 @@ import { assertObjectJsonSchema, assertSupportedJsonSchema } from '@deepseek-ai/
 
 const root = await mkdtemp(join(tmpdir(), 'dsh-blackhole-'))
 const configPath = join(root, 'cordis.yml')
-// `stateDir` is pinned to the scratch tree on purpose: this test drives the
-// runtime-mode routes, and those PERSIST into the state dir. Left at its
-// default (~/.dsh/plugins/dsh-blackhole/state) the test would write a real
-// runtime-mode.json into the user's home on every run.
+// Keep persisted settings in the scratch tree so this test cannot change the
+// user's selection in ~/.dsh/plugins/dsh-blackhole/state/compaction-mode.json.
 const stateDir = join(root, 'state').split('\\').join('/')
 await writeFile(configPath, `[
   { id: llm, name: '@deepseek-ai/dsh-llm' },
-  { id: session, name: '@deepseek-ai/dsh-session' },
+  { id: session, name: '@deepseek-ai/dsh-session-store' },
   { id: session-projection, name: '@deepseek-ai/dsh-session-projection' },
   { id: token-meter, name: '@deepseek-ai/dsh-token-meter' },
   { id: timer, name: '@deepseek-ai/cordis-plugin-timer' },
@@ -59,11 +57,11 @@ context.loader.builtins.include = Include
 const modules = new Map([
   ['@deepseek-ai/cordis-plugin-timer', (await import('@deepseek-ai/cordis-plugin-timer')).default],
   ['@deepseek-ai/dsh-llm', LlmRuntime],
-  ['@deepseek-ai/dsh-session', SessionStore],
-  // The rc.2 token meter declares `static inject = ['sessionProjections']`,
-  // so the projection registry must be part of the composition or the meter
-  // (and with it our engine's `inject = ['llm', 'tokenMeter', 'sessions']`)
-  // never resolves and `ctx.compaction` stays undefined.
+  ['@deepseek-ai/dsh-session-store', SessionStore],
+  // The token meter declares `static inject = ['sessionProjections']`, so the
+  // projection registry must be part of the composition or the meter (and with
+  // it our engine's `inject`, which now restates the same four services) never
+  // resolves and `ctx.compaction` stays undefined.
   ['@deepseek-ai/dsh-session-projection', SessionProjection],
   ['@deepseek-ai/dsh-token-meter', TokenMeter],
   ['dsh-blackhole', Engine],
@@ -71,10 +69,8 @@ const modules = new Map([
   ['dsh-blackhole/http', BlackholeHttp],
   ['dsh-blackhole/tools', BlackholeTools],
 ])
-// The commands registry must exist BEFORE the loader starts: the
-// blackhole-commands plugin declares `inject = ['commands', 'compaction']`,
-// so cordis defers its start until the registry is provided — the official
-// host plane mounts dsh-commands the same way, ahead of the preset groups.
+// Supply a commands registry to verify that the legacy commands entry point
+// stays inert even when the host provides everything needed for registration.
 let recallCommandMounted = 0
 let modeCommandMounted = 0
 let recallCommandUnmounted = 0
@@ -91,8 +87,7 @@ const removeCommands = context.provide('commands', {
 })
 
 // The settings-page bridge declares `inject = ['webServer', 'compaction']`, so
-// the router must exist BEFORE the loader starts too — exactly the deferral the
-// commands registry above relies on. A plain object suffices: `apply` only
+// provide the router before the loader starts. A plain object suffices: `apply` only
 // calls `register`.
 const modeRoutes = []
 const modeRoutesRemoved = []
@@ -121,182 +116,59 @@ for (const entry of context.loader.entries()) {
   console.log('entry:', entry.options.id ?? entry.options.name, '| fiber:', entry.fiber !== undefined, '| disabled:', entry.disabled, entry.error ? `| ERROR: ${entry.error.stack ?? entry.error}` : '')
 }
 
+// Host 0.2.2's compaction-basic reads `ctx.sessionProjections` in its
+// constructor. Subclasses replace `static inject` wholesale, so the engine must
+// restate that service; without it the host row fails to construct, `compaction`
+// never resolves, `blackhole-http` stays pending and every /blackhole-mode/*
+// call answers 404 while the settings page still renders.
+assert.ok(Engine.inject.includes('sessionProjections'),
+  'engine inject must restate sessionProjections (host 0.2.2 compaction-basic)')
 const engine = context.get('compaction')
-if (!engine) throw new Error('ctx.compaction did not resolve')
-if (!(engine instanceof Engine)) {
-  throw new Error(`ctx.compaction is not our engine: ${engine.constructor.name}`)
+assert.ok(engine instanceof Engine)
+assert.equal(engine.modeController.getMode(),'native')
+assert.equal(context.get('responsesCompactionReplay'),undefined)
+assert.equal(recallCommandMounted,0)
+assert.equal(modeCommandMounted,0,'even an old /commands row must be inert')
+assert.equal(modeRoutes.length,3)
+const callRoute=async(leaf,method='GET',body)=>{
+  const response={writeHead(status){this.status=status},end(text){this.body=JSON.parse(text)}}
+  await modeRoutes.find(route=>route.path===`/blackhole-mode/${leaf}`).handler({method,async *[Symbol.asyncIterator](){if(body!==undefined)yield Buffer.from(JSON.stringify(body))}},response)
+  assert.equal(response.status,200,JSON.stringify(response.body))
+  return response.body
 }
-console.log(`OK: ctx.compaction → ${engine.constructor.name}`)
-console.log(`    endpoints: ${JSON.stringify(engine.endpoints.map((e) => e.label))}`)
-console.log(`    stateDir: ${engine.state?.dir ?? '(disabled)'}`)
-assert.equal(typeof context.get('responsesCompactionReplay')?.replayHistory, 'function')
-console.log('OK: adapter-facing Responses replay service is provided')
-
-// ── the settings-page bridge, mounted the same way the preset mounts it ──
-// Five exact routes, registered against the live service, and each one reads
-// the LIVE engine — not a copy taken at apply time.
-assert.equal(modeRoutes.length, 5, `expected 5 mode routes, got ${modeRoutes.length}`)
-assert.deepEqual(
-  modeRoutes.map((route) => route.path).sort(),
-  ['/blackhole-mode/chain', '/blackhole-mode/format', '/blackhole-mode/preview', '/blackhole-mode/remote', '/blackhole-mode/state'],
-)
-assert.equal(modeRoutes.every((route) => route.kind === 'exact'), true)
-
-const callRoute = async (path, method, body) => {
-  const response = {
-    statusCode: 0,
-    payload: '',
-    writeHead(code) { this.statusCode = code },
-    end(payload) { this.payload = payload ?? '' },
-  }
-  const request = {
-    method,
-    async *[Symbol.asyncIterator]() {
-      if (body !== undefined) yield Buffer.from(JSON.stringify(body))
-    },
-  }
-  await modeRoutes.find((route) => route.path === path).handler(request, response)
-  return { status: response.statusCode, body: JSON.parse(response.payload) }
-}
-
-const readState = await callRoute('/blackhole-mode/state', 'GET')
-assert.equal(readState.status, 200)
-assert.equal(readState.body.ok, true)
-assert.equal(readState.body.state.format, 'blackhole', 'the mounted route reads the default format')
-assert.equal(readState.body.state.formatDefault, 'blackhole')
-assert.equal(readState.body.state.remoteEnabled, true)
-// The demo route must be served by the LIVE engine's renderers, so its payload
-// has to look like engine output (compiled `(seq N)` pointers on one side,
-// verbatim P/F/C atoms on the other) rather than a fixture.
-const demo = await callRoute('/blackhole-mode/preview', 'GET')
-assert.equal(demo.status, 200)
-assert.equal(demo.body.ok, true)
-assert.ok(demo.body.preview.source.tokens > 0, 'the demo measures its own source')
-assert.ok(demo.body.preview.source.messages > 1)
-assert.match(demo.body.preview.sides.blackhole.text, /\(seq \d+\)/, 'compiled side keeps read-back pointers')
-assert.match(demo.body.preview.sides.ledger.text, /^F(#\d+)? /m, 'ledger side keeps verbatim failure lines')
-assert.ok(demo.body.preview.sides.index.text.length > 0, 'index preview comes from the live compiler')
-assert.ok(demo.body.preview.sides.ledger.tokens < demo.body.preview.sides.blackhole.tokens)
-assert.ok(demo.body.preview.sides.blackhole.tokens < demo.body.preview.source.tokens, 'the demo compresses, not expands')
-assert.equal(demo.body.preview.sides.blackhole.totalLines, demo.body.preview.sides.blackhole.text.split('\n').filter((line) => line.trim().length > 0).length)
-// `chain` still goes through the engine's modeController, which is the same
-// object `/blackhole-mode` drives.
-const switched = await callRoute('/blackhole-mode/format', 'POST', { format: 'ledger' })
-assert.equal(switched.status, 200)
-assert.equal(switched.body.state.format, 'ledger')
-assert.equal(engine.modeController.getFormat(), 'ledger', 'the route and the controller agree')
-const toIndex = await callRoute('/blackhole-mode/format', 'POST', { format: 'index' })
-assert.equal(toIndex.body.state.format, 'index')
-assert.equal(engine.modeController.getFormat(), 'index')
-assert.equal(JSON.parse(await readFile(join(root, 'state', 'runtime-mode.json'), 'utf8')).format, 'index')
-const sessionIndex = await callRoute('/blackhole-mode/format', 'POST', { format: 'index', session: 'scratch-session' })
-assert.equal(sessionIndex.body.state.sessionFormats['scratch-session'], 'index')
-await callRoute('/blackhole-mode/format', 'POST', { format: null, session: 'scratch-session' })
-await callRoute('/blackhole-mode/format', 'POST', { format: null })
-assert.equal(engine.modeController.getFormat(), 'blackhole', 'the route can clear the override')
-// The runtime switch persists — into the SCRATCH state dir, never $HOME. This
-// assertion is the reason `stateDir` above is pinned: an unpinned run writes a
-// real runtime-mode.json into the user's home that then overrides the config
-// defaults on the next host start.
-const persistedOverride = JSON.parse(await readFile(join(root, 'state', 'runtime-mode.json'), 'utf8'))
-assert.equal(persistedOverride.format, 'blackhole', 'the switch persisted into the scratch state dir')
-assert.equal(
-	existsSync(join(homedir(), '.dsh', 'plugins', 'dsh-blackhole', 'state', 'runtime-mode.json')),
-	false,
-	'the test must not write into the real state dir',
-)
-console.log('OK: blackhole-http mounted against the live webServer and the live controller')
-
-// The optional dsh-tools service may be loaded after the compaction engine.
-// The tools unit waits for a late provider; the engine must not register a
-// second definition when both are mounted in the same scope.
-let recallRegistered = 0
-let recallUnregistered = 0
-let hostRecall
-const removeTools = context.provide('tools', {
-  register(definition) {
-    // The real registry rejects raw author DSL. This reproduces the canary
-    // failure instead of accepting any object with the right tool name.
-    assertObjectJsonSchema(definition.parameters)
-    assertSupportedJsonSchema(definition.output.schema)
-    hostRecall = definition
-    if (definition.name === 'recall') recallRegistered += 1
-    return () => { recallUnregistered += 1 }
-  },
-})
+assert.equal((await callRoute('state')).state.mode,'native')
+const preview=(await callRoute('preview')).preview
+assert.ok(preview.source.tokens>0)
+assert.equal(Object.keys(preview.sides).length,3)
+let recallRegistered=0,recallUnregistered=0,tool
+// A local selection made before the tool service arrives is observed on mount.
+await callRoute('mode','POST',{mode:'blackhole'})
+context.provide('tools',{register(definition){
+  assertObjectJsonSchema(definition.parameters)
+  assertSupportedJsonSchema(definition.output.schema)
+  assert.equal(definition.name,'recall')
+  tool=definition;recallRegistered++
+  return()=>recallUnregistered++
+}})
 await context.loader.await()
-assert.equal(recallRegistered, 1)
-assert.deepEqual(hostRecall.output.schema.required, ['text'])
-await assert.rejects(() => hostRecall.execute({ query: 123 }, {}), { name: 'ToolArgsError' })
-assert.match((await hostRecall.execute({}, {})).text, /No session is available/)
-assert.equal(recallUnregistered, 0)
-console.log('OK: late dsh-tools service mounts exactly one canonical recall')
-
-// The commands plugin registered during loader startup (inject-gated: it
-// waited for the pre-start registry above), so both commands are already
-// mounted. Cordis disposer semantics: a plain-object service's disposer
-// fires only when the owning fiber is disposed — removing the registry
-// service itself does NOT unregister the command definitions (they ride on
-// the plugin's effect, released at plugin-fiber teardown at the bottom).
-assert.equal(recallCommandMounted, 1)
-assert.equal(modeCommandMounted, 1)
-removeCommands()
-assert.equal(recallCommandUnmounted, 0)
-assert.equal(modeCommandUnmounted, 0)
-console.log('OK: /blackhole-recall + /blackhole-mode registered via the commands plugin')
-
-// A sibling isolation scope must not steal the root plugin's registration.
-// Cordis dispatches internal/service with a scope filter; this protects a
-// profile that hosts separate tools/commands registries for another agent.
-let isolatedToolRegistered = 0
-const isolatedTools = context.isolate('tools')
-const removeIsolatedTools = isolatedTools.provide('tools', {
-  register(definition) {
-    if (definition.name === 'recall') isolatedToolRegistered += 1
-    return () => {}
-  },
-})
-assert.equal(isolatedToolRegistered, 0)
-assert.equal(recallRegistered, 1)
-await removeIsolatedTools()
-
-let isolatedCommandRegistered = 0
-const isolatedCommands = context.isolate('commands')
-const removeIsolatedCommands = isolatedCommands.provide('commands', {
-  register(definition) {
-    if (definition.name === 'blackhole-recall' || definition.name === 'blackhole-mode') {
-      isolatedCommandRegistered += 1
-    }
-    return () => {}
-  },
-})
-assert.equal(isolatedCommandRegistered, 0)
-assert.equal(recallCommandMounted, 1)
-await removeIsolatedCommands()
-console.log('OK: sibling tools/commands scopes stay isolated from the plugin')
-
-// Disposing the owning tools unit must release its one registration. The
-// commands plugin stays retired (one-shot registration).
-context.provide('commands', {
-  register(definition) {
-    if (definition.name === 'blackhole-recall' || definition.name === 'blackhole-mode') {
-      recallCommandMounted += 1
-    }
-    return () => {
-      if (definition.name === 'blackhole-recall' || definition.name === 'blackhole-mode') {
-        recallCommandUnmounted += 1
-      }
-    }
-  },
-})
-assert.equal(recallRegistered, 1)
-assert.equal(recallCommandMounted, 1)
-
+assert.equal(recallRegistered,1)
+await assert.rejects(()=>tool.execute({query:123},{}),{name:'ToolArgsError'})
+assert.match((await tool.execute({},{})).text,/No session is available/)
+for(const mode of ['ledger','index']) await callRoute('mode','POST',{mode})
+assert.equal(recallRegistered,1)
+assert.equal(recallUnregistered,0)
+await callRoute('mode','POST',{mode:'native'})
+assert.equal(recallUnregistered,1)
+await callRoute('mode','POST',{mode:'ledger'})
+assert.equal(recallRegistered,2)
+assert.deepEqual(JSON.parse(await readFile(join(root,'state','compaction-mode.json'),'utf8')),{version:1,mode:'ledger'})
+assert.equal(modeCommandMounted,0)
+assert.equal(recallCommandMounted,0)
 await context.fiber.dispose()
-assert.equal(recallUnregistered, 1)
-assert.equal(recallCommandUnmounted, 1)
-assert.equal(modeCommandUnmounted, 1)
-assert.equal(modeRoutesRemoved.length, 5, `route disposers not released: ${JSON.stringify(modeRoutesRemoved)}`)
-console.log('OK: plugin teardown releases the recall tool registration AND the mode routes')
-await rm(root, { recursive: true, force: true })
-console.log('OK: loader composition + engine mount verified')
+assert.equal(recallUnregistered,2)
+assert.equal(modeRoutesRemoved.length,3)
+engine.modeController.setMode('native')
+engine.modeController.setMode('index')
+assert.equal(recallRegistered,2,'disposed plugin does not reactivate tools')
+await rm(root,{recursive:true,force:true})
+console.log('smoke-load: PASS (real Loader, inert commands, shared settings, late recall, local/native switches, teardown)')

@@ -25,7 +25,7 @@ export interface BlackholeMessage {
         readonly [key: string]: unknown;
     };
 }
-export type BlackholeBlockKind = 'user' | 'assistant' | 'thinking' | 'tool-call' | 'tool-result';
+export type BlackholeBlockKind = 'user' | 'assistant' | 'context' | 'thinking' | 'tool-call' | 'tool-result';
 export interface NormalizedBlackholeBlock {
     readonly kind: BlackholeBlockKind;
     readonly text: string;
@@ -41,6 +41,8 @@ export interface BlackholeSummaryInput {
     readonly messages: readonly BlackholeMessage[];
     readonly seqs?: readonly number[];
     readonly previousSummary?: string;
+    /** Authoritative active task from durable goal/change events; null means none is active. */
+    readonly activeGoal?: string | null;
     readonly briefTranscript?: string;
     readonly briefEntries?: readonly {
         readonly seq: number;

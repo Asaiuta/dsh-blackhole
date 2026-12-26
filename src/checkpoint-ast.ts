@@ -152,7 +152,7 @@ export function parseSummaryAst(text: string): SummaryAst {
         active = header[1]
         continue
       }
-      if (['user', 'assistant', 'system'].includes(header[1].toLowerCase())) {
+      if (['user', 'assistant', 'system', 'context'].includes(header[1].toLowerCase())) {
         active = 'history'
         role = header[1].toLowerCase()
         pendingHeader = `${value}\n`
@@ -224,6 +224,30 @@ export function mergeSummaryAst(previous: SummaryAst, fresh: SummaryAst): Summar
   }
   const omitted = [...(previous.omitted ?? []), ...(fresh.omitted ?? [])]
   return { version: 1, sections, history: [...history.values()], ...(omitted.length > 0 ? { omitted } : {}) }
+}
+
+/** Bound event detail when a durable task lifecycle can reconstruct active state. */
+export function boundSummaryHistory(ast: SummaryAst, maxTokens: number): SummaryAst {
+  if (ast.history.length === 0) return ast
+  const candidates = ast.history.map((item, index) => ({
+    id: `history:${index}:${item.id}`,
+    kind: item.kind ?? 'history' as const,
+    text: item.text,
+    cost: item.cost + LINE_COST,
+    priority: item.priority,
+    gain: (item.priority + 1) * (item.weight ?? WEIGHT_ROW),
+    mandatory: item.mandatory === true && item.kind !== 'pointer',
+    dependsOn: [],
+    sourceSeqs: item.sourceSeqs,
+    coverage: ['history'],
+  }))
+  const selectedIds = new Set(selectBudget(candidates, Math.max(1, maxTokens)).selected.map((item) => item.id))
+  const history = ast.history.filter((item, index) => selectedIds.has(`history:${index}:${item.id}`))
+  if (history.length === ast.history.length) return ast
+  const retained = new Set(history)
+  const omittedSeqs = ast.history.filter((item) => !retained.has(item)).flatMap((item) => item.sourceSeqs)
+  const omitted = compactOmissionRanges(omittedSeqs, ast.omitted)
+  return { ...ast, history, ...(omitted.length > 0 ? { omitted } : {}) }
 }
 
 /**

@@ -1,18 +1,5 @@
-/**
- * Shared plumbing between the two engines of this package: the legacy
- * Responses-only engine and the hybrid routing engine. Extracted so both
- * subclass `BasicCompactionEngine` with identical target resolution,
- * endpoint matching, state handling, and the native LLM fallback.
- *
- * @module dsh-blackhole/engine-shared
- */
-import { Context } from '@deepseek-ai/cordis';
-import type { ContentBlock, LlmCallConfig, Message, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm';
-import type { Agent } from '@deepseek-ai/dsh-agent';
-/**
- * Structural mirror of the summarizer hook's contracts. The official package
- * does not deep-export them; the shapes are stable within the seam.
- */
+/** Structural types for the sole upstream summarizer hook. */
+import type { ContentBlock, Message, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm';
 export interface SummarizationInput {
     /** The conversation's own system prompt; absent for a system-less request. */
     readonly system?: string;
@@ -39,27 +26,3 @@ export type SummaryResult = {
     /** An unmarked summary does not identify a call through this context's LLM seam. */
     llmStreamCall?: never;
 });
-/** Resolve the exact provider/model durably routed for the latest request. */
-export declare function conversationTarget(agent: Agent): Pick<LlmCallConfig, 'provider' | 'model'> | undefined;
-/** Minimal glob matcher supporting `*` and `?` (and plain equality). */
-export declare function globMatch(pattern: string, value: string): boolean;
-export declare function defaultStateDir(): string;
-/**
- * The persisted random installation id sent as `x-codex-installation-id`,
- * mirroring the upstream port's identity behavior without ever touching the
- * real Codex home (~/.codex). Resolved lazily, so a read-only stateDir just
- * omits the header.
- */
-export declare function resolveInstallationId(stateDir: string): string | undefined;
-/**
- * The compaction instruction appended to the LLM fallback call. A short,
- * self-authored prompt (the official backend replays its own instruction
- * array; this package keeps one compact version for the fallback branch).
- */
-export declare const COMPACTION_INSTRUCTION: string;
-/** Native one-shot LLM summarization, mirroring basic's summarizeWithLlm. */
-export declare function summarizeWithLlm(ctx: Context, config: {
-    summarizationProvider?: string;
-    summarizationModel?: string;
-    maxTokens?: number;
-}, input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult>;

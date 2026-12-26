@@ -23,6 +23,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { withCompactionServices } from './compaction-context.mjs'
 import {
   compileBlackholeSummary, compileInstantRegion, DEFAULT_INSTANT_OPTIONS, estimateEntryTokens,
   previousCheckpointSummary, RoutingCompactionEngine, selectBudget,
@@ -144,18 +145,29 @@ const session = {
   requestHeader() { return { config: { provider: 'deepseek', model: 'deepseek-chat' } } },
 }
 const record = (nodes) => { for (const node of nodes) session.events.push({ seq: node.seq, type: 'message', message: node.message }) }
+const recordGoal = (id, phase, objective) => session.events.push({
+  seq: nextSeq++, type: 'goal/change', data: { goal: { id, phase, objective } },
+})
 const dir = await mkdtemp(join(tmpdir(), 'dsh-blackhole-carry-'))
-const ctx = new Context()
+const ctx = withCompactionServices(new Context())
 for (const level of ['info', 'warn', 'debug', 'error']) ctx.logger[level] = () => {}
 const engine = new RoutingCompactionEngine(ctx, { auto: false, endpoints: [], stateDir: dir })
+engine.modeController.setMode('blackhole')
 const agent = { id: 'sess-carry', options: {}, session }
 record(big)
+recordGoal('goal-old', 'active', 'GOAL-OLD: establish the initial theorem.')
 const first = await engine.summarize({ system: 'sys', tools: [], messages: big.map((node) => node.message) }, agent)
 const carried = checkpointNode(first.summary[0].text)
+recordGoal('goal-old', 'complete', 'GOAL-OLD: establish the initial theorem.')
+recordGoal('goal-new', 'active', 'GOAL-NEW: verify the production persistence path.')
 record([carried, ...small])
 const second = await engine.summarize({ system: 'sys', tools: [], messages: [carried, ...small].map((node) => node.message) }, agent)
 await rm(dir, { recursive: true, force: true })
 assert.equal(second.provider, 'instant', 'a small region after a large checkpoint still compacts')
 assert.ok(second.summary[0].text.includes('small region'), 'with the fresh content')
+const secondGoal = sectionBody(second.summary[0].text, 'Session Goal')
+assert.match(secondGoal, /GOAL-NEW/u, 'the durable active goal replaces the previous goal')
+assert.doesNotMatch(secondGoal, /GOAL-OLD/u, 'completed goal text does not remain active')
+assert.match(second.summary[0].text, /\[previous goal\] GOAL-OLD/u, 'the old goal remains optional, searchable history')
 
 console.log('blackhole-carry: PASS')

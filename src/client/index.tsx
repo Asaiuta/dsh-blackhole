@@ -1,51 +1,8 @@
-/**
- * dsh-blackhole — browser half: the compaction settings page.
- *
- * This page exists because the compression switches are **runtime state**, not
- * plugin config: they have to change without remounting the compaction engine,
- * and a per-session override has to be addressable by session id. DSH publishes
- * no client→host RPC for plugin state, so the page talks to the JSON routes the
- * bundle's `blackhole-http` unit registers on the host web server
- * (`/blackhole-mode/{state,format,chain,remote,preview}`) — the same pattern
- * `dsh-market` uses for its whole UI (`fetch(api('/dsh-market/…'))`).
- *
- * That split is deliberate, and it decides what the page may do:
- *
- * - **Setting** a per-session override needs a session id, and a settings
- *   section has no session (its owner props are `{ close }`). So the page sets
- *   the global values and *clears* per-session overrides; setting one stays in
- *   the command, where the turn knows which session it is in
- *   (`/blackhole-mode format ledger session`).
- * - Every value rendered here comes from the controller the command drives, so
- *   the page and `/blackhole-mode` can never disagree.
- * - The demo is **rendered by the engine**, not by the page: `preview` returns
- *   the output of the real compilers over a fixed sample, so it cannot advertise
- *   a format the engine no longer emits.
- *
- * ## Copy rule for this file
- *
- * One line of *what this control does / what you will see*, and nothing else.
- * No rationale, no measured numbers, no "why this setting exists" paragraphs:
- * that belongs in the README, where it can be read once and updated without a
- * rebuild. The rule of thumb is that a hint must still make sense to someone
- * who has never read the docs and never will — "谁看得懂" is the failure mode in
- * both directions (a wall of justification, or a naked `blackhole | ledger`).
- *
- * The section is registered twice on purpose: `settings.section` is where a
- * user reaches it from Settings, and `plugins.row.config` is where the plugin
- * manager lists a bundle's configuration. The row key is `<bundle>#<row id>`,
- * and this bundle owns two row ids depending on plane — `dsh-blackhole` where
- * the host plane inserts it (headless/SDK) and `compaction-basic` where the
- * preset group mounts it — so both keys are registered and whichever row the
- * profile actually has finds its page.
- *
- * @module dsh-blackhole/client
- */
-
+/** Settings-only selection of official compaction or a local compiler. */
 import { useCallback, useEffect, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import { SegmentedControl, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { CheckpointFormat, CompactionFallbackMode } from '../config.ts'
+import { SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { CompactionMode } from '../runtime-mode.ts'
 import type { ModeState } from '../routes.ts'
 import type { ModePreview, PreviewSide } from '../preview.ts'
 import { mountStyles } from './styles.ts'
@@ -64,32 +21,20 @@ const ROW_KEYS = ['dsh-blackhole#dsh-blackhole', 'dsh-blackhole#compaction-basic
 
 const ROUTE_PREFIX = '/blackhole-mode'
 
-/**
- * All three local formats use the same runtime switch and recall fixes.
- */
-const FORMAT_LABELS: Record<CheckpointFormat, string> = {
-  blackhole: 'VCC 编译摘要',
-  ledger: '逐字原子台账（实验）',
-  index: '结果索引与诊断（实验）',
+const MODE_LABELS: Record<CompactionMode, string> = {
+  native: '官方压缩',
+  blackhole: 'VCC 摘要',
+  ledger: '逐字台账',
+  index: '结果索引',
 }
-
-const FORMAT_HINTS: Record<CheckpointFormat, string> = {
-  blackhole: '按主题保留目标、约束和进展，附原文回读地址。',
-  ledger: '优先保留逐字事实、要求和近期时间线。',
-  index: '优先保留工具结果地址与诊断，细节通过 recall 回读。',
+const MODE_HINTS: Record<CompactionMode, string> = {
+  native: '由 DSH 官方机制调用模型生成摘要，遵循当前模型与压缩策略。',
+  blackhole: '本地保留目标、约束和进展，附原文回读地址；不调用模型。',
+  ledger: '本地保留逐字事实、要求和近期时间线；不调用模型。',
+  index: '本地保留工具结果地址与诊断，细节通过 recall 回读；不调用模型。',
 }
-
-/** Who writes the checkpoint. `llm` is the official one-shot summarizer. */
-const CHAIN_LABELS: Record<CompactionFallbackMode, string> = {
-  instant: '本地编译',
-  'instant-then-llm': '本地优先',
-  llm: '原生摘要',
-}
-
-const FORMAT_OPTIONS = (Object.keys(FORMAT_LABELS) as CheckpointFormat[])
-  .map((value) => ({ value, label: FORMAT_LABELS[value] }))
-const CHAIN_OPTIONS = (Object.keys(CHAIN_LABELS) as CompactionFallbackMode[])
-  .map((value) => ({ value, label: CHAIN_LABELS[value] }))
+const MODE_OPTIONS = (Object.keys(MODE_LABELS) as CompactionMode[])
+  .map((value) => ({ value, label: MODE_LABELS[value] }))
 
 /**
  * Resolve a route against the page's own base, exactly like dsh-market's
@@ -207,6 +152,9 @@ export function BlackholeSettingsPage() {
 
   useEffect(() => {
     void load()
+    const refresh = () => { void load() }
+    window.addEventListener('focus', refresh)
+    return () => { window.removeEventListener('focus', refresh) }
   }, [load])
 
   const write = useCallback(async (leaf: string, body: unknown) => {
@@ -234,7 +182,7 @@ export function BlackholeSettingsPage() {
     <header className="dsh-bh-head">
       <div className="dsh-bh-overline">Compaction</div>
       <h2 className="dsh-bh-title">上下文压缩</h2>
-      <p className="dsh-bh-desc">上下文超长时，送进模型的是这份摘要。改动即时生效，不重载引擎。</p>
+      <p className="dsh-bh-desc">上下文超长时，送进模型的是这份摘要。默认使用官方压缩，手动选择本地模式后从下一次压缩生效。</p>
     </header>
   )
 
@@ -247,130 +195,30 @@ export function BlackholeSettingsPage() {
     )
   }
 
-  const overridden = state.format !== state.formatDefault
-  const chainOverridden = state.fallbackMode !== state.fallbackModeDefault
-  const remoteOverridden = state.remoteEnabled !== state.remoteEnabledDefault
-  const sessions = Object.entries(state.sessionFormats)
-
   return (
     <div className="dsh-bh">
       {head}
-
       <section className="dsh-bh-card">
         <div className="dsh-bh-field">
           <div className="dsh-bh-fieldHead">
             <span className="dsh-bh-label">压缩方式</span>
-            {overridden ? <span className="dsh-bh-badge">已覆盖</span> : null}
-            {overridden
-              ? (
-                <button
-                  type="button"
-                  className="dsh-bh-reset"
-                  disabled={busy}
-                  onClick={() => { void write('format', { format: null }) }}
-                >
-                  恢复默认
-                </button>
-              )
-              : null}
+            {state.mode === 'native' ? <span className="dsh-bh-badge">默认</span> : (
+              <button type="button" className="dsh-bh-reset" disabled={busy}
+                onClick={() => { void write('mode', { mode: 'native' }) }}>恢复官方压缩</button>
+            )}
           </div>
-          <p className="dsh-bh-hint">全局选择，后续本地压缩生效；会话专属设置优先。默认：{FORMAT_LABELS[state.formatDefault]}。</p>
+          <p className="dsh-bh-hint">选择应用于本宿主的所有预设，并在重启后保留。</p>
           <div className="dsh-bh-controls">
-            <SegmentedControl
-              id="dsh-bh-format"
-              label="压缩方式"
-              value={state.format}
-              options={FORMAT_OPTIONS}
-              disabled={busy}
-              onChange={(next: string) => { void write('format', { format: next }) }}
-            />
+            <SegmentedControl id="dsh-bh-mode" className="dsh-bh-mode" label="压缩方式" value={state.mode}
+              options={MODE_OPTIONS} disabled={busy}
+              onChange={(mode: string) => { void write('mode', { mode }) }} />
           </div>
-          <p className="dsh-bh-hint">{FORMAT_HINTS[state.format]}</p>
-        </div>
-
-        {/* ledger / index return before the backend chain and the remote gate,
-            so both controls are meaningless for them and are not rendered. */}
-        {state.format !== 'blackhole' ? null : (
-          <>
-        <div className="dsh-bh-field">
-          <div className="dsh-bh-fieldHead">
-            <span className="dsh-bh-label">压缩后端</span>
-            {chainOverridden ? <span className="dsh-bh-badge">已覆盖</span> : null}
-            {chainOverridden
-              ? (
-                <button
-                  type="button"
-                  className="dsh-bh-reset"
-                  disabled={busy}
-                  onClick={() => { void write('chain', {}) }}
-                >
-                  恢复默认
-                </button>
-              )
-              : null}
+          <div id={`dsh-bh-mode-${state.mode}-panel`} role="tabpanel" aria-labelledby={`dsh-bh-mode-${state.mode}`}>
+            <p className="dsh-bh-hint">{MODE_HINTS[state.mode]}</p>
+            <p className="dsh-bh-hint" role="status">
+              {state.mode === 'native' ? 'recall 工具未启用。' : 'recall 工具已启用，可回读原始会话；切回官方压缩时关闭。'}
+            </p>
           </div>
-          <p className="dsh-bh-hint">谁来写这份摘要。</p>
-          <div className="dsh-bh-controls">
-            <SegmentedControl
-              id="dsh-bh-chain"
-              label="压缩后端"
-              value={state.fallbackMode}
-              options={CHAIN_OPTIONS}
-              disabled={busy}
-              onChange={(next: string) => { void write('chain', { fallbackMode: next }) }}
-            />
-          </div>
-        </div>
-
-        <div className="dsh-bh-field">
-          <div className="dsh-bh-fieldHead">
-            <span className="dsh-bh-label">远端压缩</span>
-            {remoteOverridden ? <span className="dsh-bh-badge">已覆盖</span> : null}
-          </div>
-          <p className="dsh-bh-hint">先调用服务端压缩接口；关掉就全程在本机完成。</p>
-          <div className="dsh-bh-controls">
-            <Switch
-              checked={state.remoteEnabled}
-              label="远端压缩"
-              disabled={busy}
-              onChange={(next: boolean) => { void write('remote', { enabled: next }) }}
-            />
-            <span className="dsh-bh-mono">{state.endpoints}</span>
-          </div>
-        </div>
-          </>
-        )}
-      </section>
-
-      <section className="dsh-bh-card">
-        <div className="dsh-bh-field">
-          <div className="dsh-bh-fieldHead">
-            <span className="dsh-bh-label">会话级覆盖</span>
-          </div>
-          <p className="dsh-bh-hint">只对单个会话生效，优先于上面的全局设置。</p>
-          <div className="dsh-bh-controls">
-            {sessions.length === 0
-              ? <span className="dsh-bh-dim">无</span>
-              : (
-                <ul className="dsh-bh-list">
-                  {sessions.map(([sessionId, format]) => (
-                    <li className="dsh-bh-item" key={sessionId}>
-                      <span className="dsh-bh-mono">{sessionId}</span>
-                      <span className="dsh-bh-mono">{FORMAT_LABELS[format] ?? format}</span>
-                      <button
-                        type="button"
-                        className="dsh-bh-reset"
-                        disabled={busy}
-                        onClick={() => { void write('format', { format: null, session: sessionId }) }}
-                      >
-                        撤销
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-          </div>
-          <p className="dsh-bh-mono">/blackhole-mode format ledger session</p>
         </div>
       </section>
 
@@ -383,7 +231,7 @@ export function BlackholeSettingsPage() {
             </span>
           )}
         </div>
-        <p className="dsh-bh-hint">三种压缩方式对同一段对话的输出；标「当前」的是你现在用的。</p>
+        <p className="dsh-bh-hint">三种本地模式对同一段对话的输出；演示不会调用模型。</p>
         {preview === null
           ? (
             <p className="dsh-bh-dim">
@@ -393,22 +241,22 @@ export function BlackholeSettingsPage() {
           : (
             <div className="dsh-bh-panes">
               <Pane
-                name={FORMAT_LABELS.blackhole}
+                name={MODE_LABELS.blackhole}
                 source={preview.source.tokens}
                 side={preview.sides.blackhole}
-                active={state.format === 'blackhole'}
+                active={state.mode === 'blackhole'}
               />
               <Pane
-                name={FORMAT_LABELS.ledger}
+                name={MODE_LABELS.ledger}
                 source={preview.source.tokens}
                 side={preview.sides.ledger}
-                active={state.format === 'ledger'}
+                active={state.mode === 'ledger'}
               />
               <Pane
-                name={FORMAT_LABELS.index}
+                name={MODE_LABELS.index}
                 source={preview.source.tokens}
                 side={preview.sides.index}
-                active={state.format === 'index'}
+                active={state.mode === 'index'}
               />
             </div>
           )}

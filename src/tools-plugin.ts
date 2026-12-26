@@ -1,28 +1,17 @@
-/**
- * The recall tool as a first-class cordis plugin unit, mirroring the official
- * tool plugins (`dsh-tool-todo` et al.): a declared `inject = ['tools']`
- * makes cordis defer `apply` until the tool registry exists, and the
- * definition goes through the official `defineTool()` wrapper — author-DSL
- * parameters, JSON-Schema argument validation, and the structured
- * `output.render` the desktop UI consumes.
- *
- * Mounted on the host plane ([1], headless) and in the preset compaction
- * group ([2]). This unit is the sole registration owner on each plane.
- *
- * @module dsh-blackhole/tools-plugin
- */
-
+/** Recall is registered only while the shared controller selects a local compiler. */
 import type { Context } from '@deepseek-ai/cordis'
 import { adaptRecallSession } from './recall.ts'
 import { registerRecallTool } from './recall-tool.ts'
 import type { RecallSession } from './recall.ts'
+import type { BlackholeModeController } from './runtime-mode.ts'
 
 export const name = 'blackhole-tools'
 
-export const inject = ['tools'] as const
+export const inject = ['tools', 'compaction'] as const
 
 /** The slice of the cordis context this plugin touches (services arrive via inject). */
 interface ToolsHostContext {
+  compaction: { modeController: BlackholeModeController }
   tools: {
     register(definition: unknown): (() => void) | void
   }
@@ -44,6 +33,18 @@ function recallSessionFromExec(exec: unknown): RecallSession | undefined {
 export function apply(ctx: Context): void {
   const host = ctx as unknown as ToolsHostContext
   host.effect(function* () {
-    yield registerRecallTool(host.tools, recallSessionFromExec)
+    let disposeRecall: (() => void) | undefined
+    const unsubscribe = host.compaction.modeController.subscribe((mode) => {
+      if (mode === 'native') {
+        disposeRecall?.()
+        disposeRecall = undefined
+      } else if (disposeRecall === undefined) {
+        disposeRecall = registerRecallTool(host.tools, recallSessionFromExec) ?? (() => {})
+      }
+    })
+    yield () => {
+      unsubscribe()
+      disposeRecall?.()
+    }
   }, 'dsh-blackhole recall tool')
 }

@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { withCompactionServices } from './compaction-context.mjs'
 import {
   autoIndexOptions, DEFAULT_LEDGER_OPTIONS, DEFAULT_INSTANT_OPTIONS, estimateEntryTokens,
   parseCheckpointState, recallSession, renderIndexCheckpoint, renderLedger, renderPreview, RoutingCompactionEngine,
@@ -144,14 +145,13 @@ for (let round = 0; round < 4; round++) {
 const repeatedPath = renderLedger([{ seq: 99, message: ledgerNodes[0].message }], ledgerOptions, carriedLedger).text
 assert.match(repeatedPath, /^P#12 \/repo\/original.ts$/m)
 
-// The real engine consumes the old checkpoint and clears remote replay state.
+// A manually selected local engine carries the old checkpoint forward.
 const dir = await mkdtemp(join(tmpdir(), 'blackhole-candidate-'))
 try {
-  const ctx = new Context()
+  const ctx = withCompactionServices(new Context())
   for (const level of ['info', 'warn', 'debug', 'error']) ctx.logger[level] = () => {}
   const engine = new RoutingCompactionEngine(ctx, { auto: false, format: 'index', stateDir: dir, endpoints: [], indexBudget: 60 })
-  let removed = 0
-  engine.state.remove = async () => { removed++ }
+  engine.modeController.setMode('index')
   const priorMessage = { id: 'checkpoint', role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: large.text }] }
   const trailing = pair(2000, '/root/new.ts')
   trailing[1].message.content[0].text = 'fresh output '.repeat(1000)
@@ -159,7 +159,6 @@ try {
   const agent = { id: 'candidate', options: {}, session: { id: 'candidate', events: events.map(({ seq, message }) => ({ seq, message })), deriveEventMessage: (event) => event.message } }
   const result = await engine.summarize({ system: '', tools: [], messages: [priorMessage, ...trailing.map((node) => node.message)] }, agent)
   assert.equal(parseCheckpointState(result.summary[0].text).rows.length, 301)
-  assert.equal(removed, 1)
   assert.ok(estimateEntryTokens(result.summary[0].text) <= 8192)
 } finally { await rm(dir, { recursive: true, force: true }) }
 
