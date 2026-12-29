@@ -2,7 +2,10 @@
 import { spawnSync } from 'node:child_process'
 
 const suites = [
-  'runtime-mode', 'hybrid-smoke', 'routes', 'tools-plugin', 'smoke-load',
+  'runtime-mode', 'runtime-settings', 'hybrid-smoke', 'round-compaction', 'round-engine', 'native-summary',
+  'routes', 'client-settings', 'client-memory', 'tools-plugin', 'smoke-load',
+  'om-sources', 'om-ledger', 'om-projection', 'om-workers', 'om-recall',
+  'om-checkpoint', 'om-runtime', 'om-scope', 'om-integration', 'om-settings', 'om-protection', 'om-dashboard',
   'protocol-smoke', 'recall', 'recall-incremental', 'recall-evidence',
   'instant-regression', 'instant-blackhole-align', 'blackhole-summary',
   'blackhole-multiround', 'blackhole-carry', 'budget-single-pass',

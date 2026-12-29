@@ -1,6 +1,7 @@
 /** Official policy schema and local compiler budgets; old routing fields are inert. */
 import z from '@deepseek-ai/schemastery';
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic';
+import type { MemoryConfig } from './om/types.ts';
 /** Endpoint shape retained for standalone protocol utilities, not the mounted engine. */
 export interface ResponsesEndpointConfig {
     /**
@@ -64,7 +65,7 @@ export declare const CHECKPOINT_FORMATS: readonly CheckpointFormat[];
 export interface CompilerCompactionConfig {
     /** Token floor for the compiled checkpoint (scaled up by checkpointScale). Default 8192. */
     compileMaxTokens?: number;
-    /** Checkpoint cap = max(compileMaxTokens, shadowed tokens x scale), ceilinged at checkpointCap. Default 0.1. */
+    /** Optional scaling by source size, bounded by checkpointCap. Default 0 (fixed budget). */
     checkpointScale?: number;
     /** Hard ceiling for the compiled checkpoint size in tokens. Default 65536. */
     checkpointCap?: number;
@@ -102,6 +103,14 @@ export interface CompilerCompactionConfig {
 /** Local budgets plus official policy fields. Old routing fields are accepted but inert. */
 export interface HybridCompactionConfig extends BasicCompactionConfig, CompilerCompactionConfig {
     stateDir?: string;
+    /** Optional single-session observational memory; explicitly disabled by default. */
+    memory?: MemoryConfig | null;
+    /** Completed execution rounds between automatic compactions; 0 disables. */
+    roundInterval?: number;
+    /** Complete recent rounds retained by round-triggered compaction. Default 1. */
+    retainRounds?: number;
+    /** Local round compaction can freeze this much prior context. Zero forces a full merge. */
+    frozenPrefixTokens?: number;
     /** @deprecated Select a mode explicitly in Settings. */
     fallbackMode?: CompactionFallbackMode;
     /** @deprecated Select a mode explicitly in Settings. */

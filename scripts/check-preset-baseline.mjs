@@ -218,7 +218,10 @@ function main() {
     }
     asarUsed = asarFile;
     asarIndex = readAsarIndex(asarFile);
-    baselineText = asarIndex.get("node_modules/@deepseek-ai/dsh-web-app/presets/standard.patch.yml");
+    for (const prefix of ["dsh/node_modules/", "node_modules/"]) {
+      baselineText = asarIndex.get(`${prefix}@deepseek-ai/dsh-web-app/presets/standard.patch.yml`);
+      if (baselineText) break;
+    }
     if (!baselineText) {
       console.log(`skip: ${asarFile} 内没有官方 standard.patch.yml，无法比对`);
       return 0;
@@ -291,8 +294,10 @@ function main() {
     let manifest = null;
     let from = "";
     if (asarIndex) {
-      manifest = asarIndex.get(`node_modules/${pkg}/package.json`);
-      from = asarUsed;
+      for (const prefix of ["dsh/node_modules/", "node_modules/"]) {
+        manifest = asarIndex.get(`${prefix}${pkg}/package.json`);
+        if (manifest) { from = `${asarUsed} (${prefix}${pkg})`; break; }
+      }
     }
     if (!manifest) {
       let profiles = [];

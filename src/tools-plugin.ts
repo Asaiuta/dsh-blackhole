@@ -4,6 +4,8 @@ import { adaptRecallSession } from './recall.ts'
 import { registerRecallTool } from './recall-tool.ts'
 import type { RecallSession } from './recall.ts'
 import type { BlackholeModeController } from './runtime-mode.ts'
+import { DEFAULT_MEMORY_SETTINGS } from './om/settings.ts'
+import type { MemorySettings } from './om/settings.ts'
 
 export const name = 'blackhole-tools'
 
@@ -11,7 +13,7 @@ export const inject = ['tools', 'compaction'] as const
 
 /** The slice of the cordis context this plugin touches (services arrive via inject). */
 interface ToolsHostContext {
-  compaction: { modeController: BlackholeModeController }
+  compaction: { modeController: BlackholeModeController; memoryEnabled?: boolean; defaultMemorySettings?: MemorySettings }
   tools: {
     register(definition: unknown): (() => void) | void
   }
@@ -34,16 +36,30 @@ export function apply(ctx: Context): void {
   const host = ctx as unknown as ToolsHostContext
   host.effect(function* () {
     let disposeRecall: (() => void) | undefined
-    const unsubscribe = host.compaction.modeController.subscribe((mode) => {
-      if (mode === 'native') {
+    const controller = host.compaction.modeController
+    const inherited = host.compaction.defaultMemorySettings ?? { ...DEFAULT_MEMORY_SETTINGS, enabled: host.compaction.memoryEnabled === true }
+    const update = (mode: ReturnType<BlackholeModeController['getMode']>, memory: MemorySettings | null): void => {
+      if (mode === 'native' && !(memory ?? inherited).enabled) {
         disposeRecall?.()
         disposeRecall = undefined
       } else if (disposeRecall === undefined) {
         disposeRecall = registerRecallTool(host.tools, recallSessionFromExec) ?? (() => {})
       }
-    })
+    }
+    let unsubscribeMode: (() => void) | undefined
+    let unsubscribeMemory: (() => void) | undefined
+    try {
+      unsubscribeMode = controller.subscribe(mode => update(mode, controller.getMemorySettings()))
+      unsubscribeMemory = controller.subscribeMemory(memory => update(controller.getMode(), memory))
+    } catch (error) {
+      unsubscribeMode?.()
+      unsubscribeMemory?.()
+      disposeRecall?.()
+      throw error
+    }
     yield () => {
-      unsubscribe()
+      unsubscribeMode?.()
+      unsubscribeMemory?.()
       disposeRecall?.()
     }
   }, 'dsh-blackhole recall tool')

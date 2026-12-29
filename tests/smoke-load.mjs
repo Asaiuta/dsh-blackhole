@@ -132,7 +132,7 @@ assert.equal(engine.modeController.getMode(),'native')
 assert.equal(context.get('responsesCompactionReplay'),undefined)
 assert.equal(recallCommandMounted,0)
 assert.equal(modeCommandMounted,0,'even an old /commands row must be inert')
-assert.equal(modeRoutes.length,3)
+assert.equal(modeRoutes.length,9,'OM adds three dashboard routes alongside the existing six settings routes')
 const callRoute=async(leaf,method='GET',body)=>{
   const response={writeHead(status){this.status=status},end(text){this.body=JSON.parse(text)}}
   await modeRoutes.find(route=>route.path===`/blackhole-mode/${leaf}`).handler({method,async *[Symbol.asyncIterator](){if(body!==undefined)yield Buffer.from(JSON.stringify(body))}},response)
@@ -140,6 +140,10 @@ const callRoute=async(leaf,method='GET',body)=>{
   return response.body
 }
 assert.equal((await callRoute('state')).state.mode,'native')
+const settings={roundInterval:4,retainRounds:1,summaryModel:null}
+assert.deepEqual((await callRoute('settings','POST',settings)).state.settings,settings)
+assert.deepEqual(engine.getSettings(),settings,'HTTP settings reach the actual engine')
+assert.equal((await callRoute('models')).providers.length,0)
 const preview=(await callRoute('preview')).preview
 assert.ok(preview.source.tokens>0)
 assert.equal(Object.keys(preview.sides).length,3)
@@ -169,7 +173,7 @@ assert.equal(modeCommandMounted,0)
 assert.equal(recallCommandMounted,0)
 await context.fiber.dispose()
 assert.equal(recallUnregistered,2)
-assert.equal(modeRoutesRemoved.length,3)
+assert.equal(modeRoutesRemoved.length,9,'teardown removes all settings and dashboard routes')
 engine.modeController.setMode('native')
 engine.modeController.setMode('index')
 assert.equal(recallRegistered,2,'disposed plugin does not reactivate tools')

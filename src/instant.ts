@@ -34,7 +34,7 @@
  * @module dsh-blackhole/instant
  */
 
-import { selectBudget } from './budget.ts'
+import { evidenceTier, selectResultBudget } from './checkpoint-budget.ts'
 import { isHarnessContextSource, isTransientContextSource } from './message-sources.ts'
 
 // ── tokenizer (VCC `_tokenize` / `_TOK_RE`) ────────────────────────────────
@@ -1181,39 +1181,28 @@ export function compileInstantRegion(
 
   // A structured outer checkpoint may own the sole budget decision. Avoid a
   // redundant selection pass when the entry set already fits the supplied cap.
-  if (stats.tokens <= maxTokens) return { entries, stats, capped: false }
+  if (stats.tokens <= maxTokens && (stats.tokens + entries.length <= maxTokens
+    || estimateEntryTokens(joinInstantEntries(entries)) <= maxTokens)) return { entries, stats, capped: false }
 
   // ── cap enforcement ────────────────────────────────────────────────────
   // Drop the oldest tool/media/note rows first, then the oldest
   // text/reasoning rows; the newest content always survives. A note entry
   // records what was elided (with the seq range) so the loss stays explicit.
   const originalEntries = [...entries]
-  // A standalone `* result M` row is only a fallback route; a surviving call
-  // row that already says `-> result M` makes it redundant.
-  const carriersByResult = new Map<number, string[]>()
-  originalEntries.forEach((entry, index) => {
-    if (entry.kind === 'pointer') return
-    for (const match of entry.text.matchAll(/-> result (\d+)/g)) {
-      const resultSeq = Number(match[1])
-      const ids = carriersByResult.get(resultSeq) ?? []
-      ids.push(`instant:${index}:${entry.seq}:${entry.kind}`)
-      carriersByResult.set(resultSeq, ids)
-    }
-  })
   const candidates = originalEntries.map((entry, index) => ({
     id: `instant:${index}:${entry.seq}:${entry.kind}`,
     kind: entry.kind === 'pointer' ? 'pointer' as const : 'history' as const,
     text: entry.text,
-    cost: estimateEntryTokens(entry.text),
+    cost: estimateEntryTokens(entry.text) + 1,
+    tier: evidenceTier(entry.text),
     priority: entry.seq * 10 + (entry.kind === 'text' ? 2 : entry.kind === 'tool-error' ? 4 : 0),
     gain: Math.max(1, entry.seq + (entry.kind === 'tool-error' ? 100 : entry.kind === 'text' ? 50 : 0)),
     mandatory: entry.kind === 'pointer',
     dependsOn: [],
     sourceSeqs: entry.seq >= 0 ? [entry.seq] : [],
     coverage: [entry.kind],
-    ...(entry.kind === 'pointer' ? { coveredBy: carriersByResult.get(entry.seq) ?? [] } : {}),
   }))
-  const plan = selectBudget(candidates, maxTokens, {
+  const plan = selectResultBudget(candidates, maxTokens, {
     omissionFor: (omitted) => {
       if (omitted.length === 0) return undefined
       const seqs = omitted.flatMap((candidate) => candidate.sourceSeqs).sort((a, b) => a - b)
@@ -1222,7 +1211,9 @@ export function compileInstantRegion(
       const span = uniqueSeqs[0] === uniqueSeqs.at(-1)
         ? `seq ${uniqueSeqs[0]}`
         : `seqs ${uniqueSeqs[0]}-${uniqueSeqs.at(-1)}`
-      const noteText = `[${omitted.length} entries elided: ${span}]`
+      const route = omitted.some(item => item.kind === 'pointer')
+        ? `; recall #${uniqueSeqs[0]}-${uniqueSeqs.at(-1)} (tool results; page, limit), #N for details` : ''
+      const noteText = `[${omitted.length} entries elided: ${span}${route}]`
       return {
         id: 'instant:omitted-span',
         kind: 'pointer',
@@ -1238,22 +1229,12 @@ export function compileInstantRegion(
     },
   })
   const indexById = new Map(candidates.map((candidate, index) => [candidate.id, index]))
-  const retained = plan.selected.flatMap((candidate) => {
-    if (candidate.id === 'instant:omitted-span') {
-      return [{ seq: -1, text: candidate.text, kind: 'note' as const }]
-    }
-    const index = indexById.get(candidate.id)
-    return index === undefined ? [] : [originalEntries[index]]
-  })
-  const orderedRetained = retained.sort((left, right) => {
-    if (left.kind === 'note') return -1
-    if (right.kind === 'note') return 1
-    const leftIndex = originalEntries.indexOf(left)
-    const rightIndex = originalEntries.indexOf(right)
-    return leftIndex - rightIndex
-  })
+  const selected = new Set(plan.selected.map(item => item.id))
   entries.length = 0
-  entries.push(...orderedRetained)
+  if (plan.omission) entries.push({ seq: -1, text: plan.omission.text, kind: 'note' })
+  candidates.forEach((item, index) => {
+    if (selected.has(item.id)) entries.push(originalEntries[index])
+  })
   const removed = plan.omitted.flatMap((candidate) => {
     const index = indexById.get(candidate.id)
     return index === undefined ? [] : [originalEntries[index]]

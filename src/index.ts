@@ -19,6 +19,28 @@ export { RemoteCompactionStateStore } from './remote-state.ts'
 export type { RemoteCompactionStateEntry, ResponsesCompactionReplay } from './remote-state.ts'
 // Shared seam contracts.
 export type { SummarizationInput, SummaryResult } from './engine-shared.ts'
+export { selectRoundCompactionRange } from './round-compaction.ts'
+export type { RoundCompactionOptions, RoundCompactionRange } from './round-compaction.ts'
+export type { SummaryModelOverride } from './native-summary.ts'
+export { MemoryConfigSchema, resolveMemoryConfig } from './om/config.ts'
+export { DEFAULT_MEMORY_SETTINGS, normalizeMemorySettings, memorySettingsFromConfig, resolveMemorySettings } from './om/settings.ts'
+export type { MemorySettings } from './om/settings.ts'
+export { MemoryCheckpoint } from './om/checkpoint.ts'
+export type {
+  MemoryTruth, MemoryRunRejection, MemorySessionSummary, MemoryRecordSummary, MemoryView,
+  MemoryRunReceipt, MemorySessionsResponse, MemoryViewResponse, MemoryRunResponse, MemoryErrorResponse,
+} from './om/view-types.ts'
+export { collectMemorySources, canSupersedeProtected, memorySourcesForRegion } from './om/sources.ts'
+export { OM_OBSERVATIONS, OM_REFLECTIONS, OM_DROPS, memoryId, isMemoryId, isProtectedObservation, foldMemoryLedger, MemoryLedgerFold } from './om/ledger.ts'
+export { renderMemoryProjection, stripMemoryProjection } from './om/projection.ts'
+export { runMemoryWorker, memoryWorkerSessionId, MemoryScopeOverflowError } from './om/workers.ts'
+export { recallMemory, relatedMemory } from './om/recall.ts'
+export type { MemoryWorkerInput, MemoryWorkerResult } from './om/workers.ts'
+export type {
+  MemoryRelevance, MemoryStage, MemoryEvent, MemorySource, MemoryObservation,
+  MemoryReflection, MemoryWorkerUsage, ObservationBatch, ReflectionBatch, DropBatch,
+  MemoryLedger, MemoryProjection, MemoryModel, MemoryModelConfig, MemoryConfig, ResolvedMemoryConfig, MemoryConstraintEvidence,
+} from './om/types.ts'
 // The deterministic local compiler (exported for tests and replay tooling).
 export {
   compileInstantRegion,
@@ -150,8 +172,18 @@ export type {
   RecallCommandRegistry,
   RecallCommandResult,
 } from './recall-command.ts'
-export { COMPACTION_MODES, RUNTIME_MODE_FILE, getModeController, isCompactionMode, resolveModeDirectory } from './runtime-mode.ts'
-export type { BlackholeModeController, CompactionMode } from './runtime-mode.ts'
+export {
+  COMPACTION_MODES,
+  DEFAULT_COMPACTION_SETTINGS,
+  RUNTIME_MODE_FILE,
+  RUNTIME_SETTINGS_FILE,
+  RUNTIME_MEMORY_SETTINGS_FILE,
+  getModeController,
+  isCompactionMode,
+  normalizeCompactionSettings,
+  resolveModeDirectory,
+} from './runtime-mode.ts'
+export type { BlackholeModeController, CompactionMode, CompactionSettings, SummaryModelSettings } from './runtime-mode.ts'
 // Settings-page bridge: JSON routes over the same modeController seam.
 export {
   createModeRoutes,
@@ -161,7 +193,9 @@ export {
 } from './routes.ts'
 export type {
   ModeRoute,
+  ModeRouteOptions,
   ModeState,
+  SummaryModelCatalog,
   WebServerService,
 } from './routes.ts'
 // Settings-page result demo (pure renderers over a built-in sample).

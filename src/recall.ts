@@ -28,6 +28,9 @@ import { recallQueryTerms, recallRegexFromQuery } from './recall-regex.ts'
 import { recallTranscriptSnippets } from './recall-snippets.ts'
 import { forgeRecallArguments, isForgeFileTool } from './forge-arguments.ts'
 import { readForgeReceipt, forgeReceiptLine } from './forge-evidence.ts'
+import { foldMemoryLedger, isMemoryId, OM_DROPS, OM_OBSERVATIONS, OM_REFLECTIONS } from './om/ledger.ts'
+import { recallMemory, relatedMemory, scopeMemoryLedger } from './om/recall.ts'
+import type { MemoryLedger } from './om/types.ts'
 
 export type { RecallDrillDown, RecallFileMatch, RecallFileOperation } from './recall-files.ts'
 
@@ -37,6 +40,7 @@ export type RecallMode = 'hybrid' | 'file' | 'touched'
 export interface RecallEvent {
   readonly seq: number
   readonly type?: string
+  readonly ignorable?: boolean
   readonly data?: unknown
 }
 
@@ -86,16 +90,12 @@ export interface RecallResult {
   readonly totalPages: number
 }
 
-/**
- * OM memory ids are intentionally reserved for a future ledger integration.
- * Keeping the predicate here lets the tool/command fail clearly instead of
- * silently treating an OM id as an ordinary transcript search.
- */
-export const isOmMemoryId = (query: string | undefined): boolean => /^[a-f0-9]{12}$/u.test((query ?? '').trim())
+/** Legacy bare-ID predicate; OM query resolution lives in the memory ledger. */
+export const isOmMemoryId = (query: string | undefined): boolean => isMemoryId((query ?? '').trim())
 
+/** @deprecated Retained for callers that imported the former placeholder. */
 export const OM_RECALL_TODO =
-  'OM 回读在 dsh-blackhole 中暂未实现：12 位 observation/reflection ID 尚未建立索引。' +
-  '请使用 #N、#N:path，或以文本/正则查询转录内容。'
+  'OM 回读已支持 observation/reflection ID。请使用 om:list、om:status 或 om:<12 位 ID>。'
 
 export interface RecallToolDefinition {
   readonly name: 'recall'
@@ -421,9 +421,8 @@ const renderMessage = (message: BlackholeMessage, seq: number): {
   }
 }
 
-function buildRecallEntry(session: RecallSession, event: RecallEvent): RecallEntry | undefined {
+function buildRecallEntry(session: RecallSession, event: RecallEvent, message = session.deriveEventMessage(event)): RecallEntry | undefined {
   if (!Number.isSafeInteger(event.seq)) return undefined
-  let message = session.deriveEventMessage(event)
   if (message === null) return undefined
   const receipt = readForgeReceipt(event as unknown as import('./session-access.ts').SessionEventLike)
   if (receipt) message = { ...message, content: [{ type: 'text', text: forgeReceiptLine(receipt) }, ...message.content ?? []] }
@@ -661,12 +660,101 @@ const formatTouched = (
   }
 }
 
+function resultPage(params: RecallQuery) {
+  const explicitOffset = Number.isFinite(params.offset) ? Math.max(0, Math.floor(params.offset!)) : undefined
+  const pageSize = Number.isFinite(params.limit)
+    ? Math.min(MAX_RESULT_ENTRIES, Math.max(1, Math.floor(params.limit!)))
+    : PAGE_SIZE
+  const requestedPage = params.page
+  const page = explicitOffset === undefined
+    ? (typeof requestedPage === 'number' && Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1)
+    : Math.floor(explicitOffset / pageSize) + 1
+  return { page, pageSize, offset: explicitOffset ?? (page - 1) * pageSize }
+}
+
+/** Scan the ordered durable log, not the current surface or the numeric span. */
+function recallToolRange(session: RecallSession, params: RecallQuery, start: number, end: number): RecallResult {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end) {
+    return { text: 'Invalid recall range. Use #A-B with safe integers 0 <= A <= B.', entries: [], total: 0, page: 1, totalPages: 1 }
+  }
+  const { page, offset, pageSize } = resultPage(params)
+  const allowed = params.scope === 'all' || session.lineageSeqs === undefined ? undefined : new Set(session.lineageSeqs)
+  const entries: RecallEntry[] = []
+  // Snapshots are ordered by seq but can have gaps in structural sessions.
+  let low = 0, high = session.events.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (session.events[mid].seq < start) low = mid + 1
+    else high = mid
+  }
+  let total = 0
+  for (let index = low; index < session.events.length; index++) {
+    const event = session.events[index]
+    if (event.seq > end) break
+    if (!Number.isSafeInteger(event.seq) || (allowed && !allowed.has(event.seq))) continue
+    // Only embedded result blocks require a projection to identify the row.
+    let message: BlackholeMessage | null | undefined
+    if (event.type !== 'tool/result') {
+      if (event.type !== undefined && event.type !== 'message' && event.type !== 'user/message') continue
+      message = session.deriveEventMessage(event)
+      if (message?.role !== 'tool' && !message?.content?.some(block => block.type === 'tool-result')) continue
+    }
+    total++
+    if (total <= offset || entries.length >= pageSize) continue
+    const entry = buildRecallEntry(session, event, message)
+    if (entry !== undefined) entries.push(entry)
+  }
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  const lines = entries.map(({ seq, message }) => {
+    const blocks = message.role === 'tool' ? message.content : message.content?.filter(block => block.type === 'tool-result')
+    const error = asRecord(message)?.isError === true || blocks?.some(block => block.isError)
+    const preview = flattenBlocks(blocks, TOOL_RESULT_PREVIEW_CHARS).replace(/\s+/gu, ' ').trim()
+    // Reserve every address and the continuation even on a full 100-row UTF-8 page.
+    return `#${seq} ${error ? '[error] ' : ''}${clipRecallUtf8(preview, 400) || '(empty)'}`
+  })
+  const scope = params.scope === 'all' ? ' scope:all' : ''
+  const header = `#${start}-${end}: ${total} tool results, page ${page}/${totalPages}. Use #N${scope} for full context.`
+  const cursor = offset % pageSize === 0 ? `page:${page + 1}` : `offset:${offset + pageSize}`
+  const next = offset + pageSize < total ? `\nNext: ${cursor} limit:${pageSize}${scope}` : ''
+  const text = `${header}\n${lines.join('\n') || 'No tool results on this page.'}${next}`
+  return { text: capRecallOutput(text), entries, total, page, totalPages }
+}
+
 /** Execute one recall query against a DSH session. */
 export function recallSession(session: RecallSession, params: RecallQuery = {}): RecallResult {
   const mode = params.mode ?? 'hybrid'
   const query = normalizeQuery(params.query)
-  if (isOmMemoryId(query)) {
-    return { text: OM_RECALL_TODO, entries: [], total: 0, page: 1, totalPages: 1 }
+  const range = mode === 'touched' ? null : /^#(\d+)-(\d+)$/u.exec(query)
+  if (range) return recallToolRange(session, params, Number(range[1]), Number(range[2]))
+  const memoryScope: Pick<RecallSession, 'events' | 'lineageSeqs'> = params.scope === 'all' ? { events: session.events } : session
+  const sourceEntries = new Map<number, RecallEntry | undefined>()
+  const memoryResult = recallMemory(memoryScope, query, params, (seq) => {
+    if (!sourceEntries.has(seq)) {
+      const event = session.events.find((candidate) => candidate.seq === seq)
+      sourceEntries.set(seq, event === undefined ? undefined : buildRecallEntry(session, event))
+    }
+    const entry = sourceEntries.get(seq)
+    return entry === undefined ? undefined : `#${seq}\n${entry.expandedText}`
+  })
+  if (memoryResult !== undefined) {
+    const entries = memoryResult.sourceSeqs.flatMap((seq) => {
+      const entry = sourceEntries.get(seq)
+      return entry === undefined ? [] : [entry]
+    })
+    return { text: memoryResult.text, entries, total: memoryResult.total, page: memoryResult.page, totalPages: memoryResult.totalPages }
+  }
+  let memoryLedger: MemoryLedger | undefined
+  const appendRelated = (text: string, seqs: readonly number[]): string => {
+    if (!session.events.some((event) => event.ignorable === true &&
+      (event.type === OM_OBSERVATIONS || event.type === OM_REFLECTIONS || event.type === OM_DROPS))) return text
+    memoryLedger ??= scopeMemoryLedger(foldMemoryLedger(session.events), memoryScope.lineageSeqs)
+    const related = relatedMemory(memoryLedger, new Set(seqs))
+    if (!related) return text
+    const suffix = `\n\n${related}`
+    const bodyBudget = MAX_RECALL_OUTPUT_BYTES - recallUtf8ByteLength(suffix)
+    if (recallUtf8ByteLength(text) <= bodyBudget) return `${text}${suffix}`
+    const note = '\n\n... (recall response truncated at 50KB; narrow the query or drill into a specific file.)'
+    return capRecallOutput(`${clipRecallUtf8(text, Math.max(0, bodyBudget - recallUtf8ByteLength(note)))}${note}${suffix}`)
   }
   if (mode !== 'touched') {
     const exactSeq = parseEntryReference(query)
@@ -691,9 +779,9 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
         return { text: `No source event found for seq ${directSeq}.`, entries: [], total: 0, page: 1, totalPages: 1 }
       }
       return {
-        text: exactSeq !== undefined
+        text: appendRelated(exactSeq !== undefined
           ? capRecallOutput(`#${entry.seq}\n${entry.expandedText}`)
-          : renderRecallFileDrillDown(entry.seq, entry.fileOperations, directDrillDown!),
+          : renderRecallFileDrillDown(entry.seq, entry.fileOperations, directDrillDown!), [entry.seq]),
         entries: [entry],
         total: 1,
         page: 1,
@@ -726,7 +814,7 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
       return { text: `Cannot expand indices outside the selected scope: ${entryReference}. Use scope:'all' to reach other branches.`, entries: [], total: 0, page: 1, totalPages: 1 }
     }
     return {
-      text: capRecallOutput(`#${entry.seq}\n${entry.expandedText}`),
+      text: appendRelated(capRecallOutput(`#${entry.seq}\n${entry.expandedText}`), [entry.seq]),
       entries: [entry],
       total: 1,
       page: 1,
@@ -750,7 +838,7 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
       return { text: `Cannot expand indices outside the selected scope: ${drillDown.seq}. Use scope:'all' to reach other branches.`, entries: [], total: 0, page: 1, totalPages: 1 }
     }
     return {
-      text: renderRecallFileDrillDown(entry.seq, entry.fileOperations, drillDown),
+      text: appendRelated(renderRecallFileDrillDown(entry.seq, entry.fileOperations, drillDown), [entry.seq]),
       entries: [entry],
       total: 1,
       page: 1,
@@ -770,16 +858,7 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
     return entry === undefined ? [] : [entry]
   })
   const merged = [...new Map([...ranked, ...expanded].map((entry) => [entry.seq, entry])).values()]
-  const explicitOffset = Number.isFinite(params.offset) ? Math.max(0, Math.floor(params.offset!)) : undefined
-  const explicitLimit = Number.isFinite(params.limit)
-    ? Math.min(MAX_RESULT_ENTRIES, Math.max(1, Math.floor(params.limit!)))
-    : undefined
-  const pageSize = explicitLimit ?? PAGE_SIZE
-  const requestedPage = params.page
-  const page = explicitOffset === undefined
-    ? (typeof requestedPage === 'number' && Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1)
-    : Math.floor(explicitOffset / pageSize) + 1
-  const offset = explicitOffset ?? ((page - 1) * pageSize)
+  const { page, offset, pageSize } = resultPage(params)
   const totalPages = Math.max(1, Math.ceil(merged.length / pageSize))
   const pagedEntries = merged.slice(offset, offset + pageSize)
   // Explicit expansions supplement search pagination: keep them in the
@@ -824,7 +903,7 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
     return snippets.length === 0 ? '' : `\n[transcript matches; partial excerpts, use #${entry.seq} or expand for full context]\n${snippets.join('\n[…]\n')}`
   }
   const text = capRecallOutput(`${header}\n\n${decorated.map((entry) => `#${entry.seq}\n${expandedSeqs.has(entry.seq) ? entry.expandedText : entry.text}${transcriptNotes(entry)}${fileNotes(entry)}`).join('\n\n') || 'No matching session entries.'}${nextPage}${expansionNotice}${resultNotice}`)
-  return { text, entries: decorated, total: merged.length, page, totalPages }
+  return { text: appendRelated(text, decorated.map((entry) => entry.seq)), entries: decorated, total: merged.length, page, totalPages }
 }
 
 /**
@@ -834,7 +913,7 @@ export function recallSession(session: RecallSession, params: RecallQuery = {}):
  * by `recallQueryFromUnknown()`'s clamps instead.
  */
 const recallParameters: Record<string, unknown> = {
-  query: { type: 'string', description: 'Plain keyword search; punctuation does not select regex. Use /pattern/i for regex. Search pages contain partial excerpts: #N or expand restores full context. #N:path drills file content with :full or :offset:limit. 12-char OM ids are TODO.' },
+  query: { type: 'string', description: 'Plain keyword search; punctuation does not select regex. Use /pattern/i for regex. Search pages contain partial excerpts: #N or expand restores full context. #A-B lists tool results (page/limit). #N:path drills file content with :full or :offset:limit. OM: use a 12-character memory ID, om:<ID>, om:list, or om:status.' },
   expand: { type: 'array', items: { type: 'integer' }, description: 'Durable seq numbers to expand.' },
   page: { type: 'integer', description: '1-based result page.' },
   offset: { type: 'integer', description: 'Zero-based result offset.' },
@@ -921,13 +1000,12 @@ export function createRecallTool(
  */
 export function adaptRecallSession(session: unknown): RecallSession | undefined {
   if (typeof session !== 'object' || session === null) return undefined
-  const candidate = session as SessionEventSource
+  const candidate = session as SessionEventSource & { id?: unknown; lineageSeqs?: readonly number[] }
   if (candidate.snapshotEvents === undefined && !Array.isArray(candidate.events)) return undefined
   return {
     events: readSessionEvents(candidate) as readonly RecallEvent[],
     deriveEventMessage: (event) => deriveSessionMessage(candidate, event) as BlackholeMessage | null,
-    ...(typeof (candidate as unknown as { id?: unknown }).id === 'string'
-      ? { sessionId: (candidate as unknown as { id: string }).id }
-      : {}),
+    ...(typeof candidate.id === 'string' ? { sessionId: candidate.id } : {}),
+    ...(Array.isArray(candidate.lineageSeqs) ? { lineageSeqs: candidate.lineageSeqs } : {}),
   }
 }

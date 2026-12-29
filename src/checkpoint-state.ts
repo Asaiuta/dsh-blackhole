@@ -59,14 +59,27 @@ const validSeq = (value: string): boolean => Number.isSafeInteger(Number(value))
 export function parseCheckpointState(text = ''): CheckpointState {
   const state: CheckpointState = { rows: [], diagnostics: [], facts: [], requirements: [], omissions: [] }
   const lines = text.split('\n')
-  const explicitRoot = lines.find((line) => /^R: /u.test(line))?.slice(3)
-  const root = explicitRoot ?? lines.find((line) => /^R /u.test(line))?.slice(2)
+  // A root belongs to its index segment only. Never bind an earlier row to a
+  // later declaration or apply a preceding segment's root to an unrooted row.
+  let root: string | undefined
+  let explicit = false
   for (const [index, raw] of lines.entries()) {
     const line = raw.trim()
+    if (line === '---' || line.startsWith('## ')) {
+      root = undefined
+      explicit = false
+      continue
+    }
+    if (raw.startsWith('R: ') || raw.startsWith('R ')) {
+      explicit = raw.startsWith('R: ')
+      const prefix = raw.slice(explicit ? 3 : 2)
+      root = /[\\/]$/u.test(prefix) && isCheckpointPath(prefix) ? prefix : undefined
+      continue
+    }
     const row = /^#(\d+) (\S+?)(?:@(\d+))?(?: (.*?))?( !)?$/u.exec(line)
     if (row && validSeq(row[1]) && (row[3] === undefined || validSeq(row[3]))) {
       state.rows.push({ seq: Number(row[1]), tool: row[2], callSeq: row[3] ? Number(row[3]) : undefined,
-        arg: restoreRoot(row[4] ?? '', row[2], root, explicitRoot !== undefined), flagged: row[5] !== undefined })
+        arg: restoreRoot(row[4] ?? '', row[2], root, explicit), flagged: row[5] !== undefined })
       continue
     }
     const diagnostic = /^F #(\d+) (.+)$/u.exec(line)

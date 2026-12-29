@@ -113,7 +113,7 @@ const dir = await mkdtemp(join(tmpdir(), 'blackhole-native-'))
 const originalFetch = globalThis.fetch
 globalThis.fetch = () => { throw new Error('remote Responses path must never run') }
 const calls = []
-const llm = { async *stream(options) {
+const llm = { resolveModelInfo: async () => ({}), async *stream(options) {
   calls.push(options)
   yield {type:'block-start',index:0,blockType:'text'}
   yield {type:'text-delta',index:0,text:'Official checkpoint'}

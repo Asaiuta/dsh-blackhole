@@ -20,6 +20,8 @@ export interface Requirement {
 export declare const ruleWordPattern: (han: readonly string[], english: readonly string[], flags?: string) => RegExp;
 /** A rule that states a taste rather than a prohibition. */
 export declare const PREFERENCE_WORD_RE: RegExp;
+/** OM compares literal targets; local compilers keep their compact whitespace policy. */
+export declare function literalRequirementSentences(text: string): string[];
 export declare function splitRequirementSentences(text: string): string[];
 /** Extract every independently actionable sentence while preserving its wording. */
 export declare function parseRequirementText(text: string, sourceSeq?: number): Requirement[];

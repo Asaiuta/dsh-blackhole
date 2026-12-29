@@ -59,5 +59,5 @@ export declare function normalizeBlackholeMessages(messages: readonly BlackholeM
 export declare function filterBlackholeNoise(blocks: readonly NormalizedBlackholeBlock[], noisePatterns?: readonly RegExp[]): NormalizedBlackholeBlock[];
 /** Compile a blackhole-style structured summary with a durable recall footer. */
 export declare function compileBlackholeSummary(input: BlackholeSummaryInput): string;
-/** Pull the latest previous compact checkpoint text from a DSH message list. */
-export declare function previousCheckpointSummary(messages: readonly BlackholeMessage[]): string | undefined;
+/** Surface order is authoritative: a checkpoint's own event can postdate a later delta. */
+export declare function previousCheckpointSummary(messages: readonly BlackholeMessage[], target?: 'blackhole' | 'index' | 'ledger'): string | undefined;

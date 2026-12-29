@@ -23,7 +23,7 @@
 
 import { countTokens, estimateMessagesTokens } from './instant.ts'
 import type { CompilerNode, InstantCompileOptions, RawMessage } from './instant.ts'
-import { compileInstantRegion, joinInstantEntries } from './instant.ts'
+import { compileInstantRegion } from './instant.ts'
 import { compileBlackholeSummary } from './blackhole-summary.ts'
 import type { BlackholeMessage } from './blackhole-summary.ts'
 import { renderLedger } from './ledger.ts'
@@ -294,7 +294,7 @@ export interface ModePreview {
 
 /** Knobs the engine supplies so the demo matches the live configuration. */
 export interface ModePreviewOptions {
-  /** Compiler options in effect (the same object `instantSummarize` uses). */
+  /** Compiler options in effect for real local checkpoints. */
   instant: InstantCompileOptions
   /** Ledger budgets in effect. */
   ledger: ResolvedLedgerOptions
@@ -321,12 +321,12 @@ export function renderPreview(options: ModePreviewOptions): ModePreview {
   const sourceTokens = estimateMessagesTokens(messages)
   const cap = options.capFor(sourceTokens)
 
-  const compiled = compileInstantRegion([...PREVIEW_SAMPLE], options.instant, cap)
+  const compiled = compileInstantRegion([...PREVIEW_SAMPLE], options.instant, Number.MAX_SAFE_INTEGER)
   const compiledText = compileBlackholeSummary({
     messages: messages as BlackholeMessage[],
     seqs,
     previousSummary: '',
-    briefTranscript: joinInstantEntries(compiled.entries),
+    briefEntries: compiled.entries,
     maxTokens: cap,
   })
 

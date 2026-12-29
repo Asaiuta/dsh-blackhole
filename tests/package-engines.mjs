@@ -1,15 +1,12 @@
 /**
- * The declared DSH range must cover what the engine actually injects.
+ * The declared DSH range must cover what the engine actually injects and imports.
  *
- * Floor: `RoutingCompactionEngine` declares `sessionProjections`, which the
- * official `BasicCompactionEngine` only reads from 0.2.2 on. A floor that
- * still advertises 0.2.0-rc.2 installs cleanly and then leaves the host row
- * pending — the same shape as the 404 this floor was raised for.
+ * Floor: 0.4.0-rc.1 is the first line with the RequestMessage summarizer input,
+ * `scopeTarget` from `@deepseek-ai/dsh-scope`, and the rewritten compaction-basic
+ * pressure algorithm; the typecheck plus all offline suites run against
+ * 0.4.0-rc.1 devDependencies.
  *
- * Ceiling: `<0.4.0` covers the 0.3.x line. On 0.3.0-rc.4 the compaction-basic
- * and compaction sources are unchanged from 0.2.3-alpha.4 (only the host adds
- * the `sessionData` provider that session-projection now injects), and the
- * typecheck plus all offline suites run against 0.3.0-rc.4 devDependencies.
+ * Ceiling: `<0.5.0` covers the 0.4.x line.
  *
  * Run: node tests/package-engines.mjs
  */
@@ -20,9 +17,9 @@ const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url
 
 assert.equal(
   pkg.engines.dsh,
-  '>=0.2.2-rc.1 <0.4.0',
-  'engines.dsh must cover the 0.2.2 floor (sessionProjections) and the verified 0.3.x line',
+  '>=0.4.0-rc.1 <0.5.0',
+  'engines.dsh must cover the verified 0.4.0-rc.1 floor and the 0.4.x line',
 )
 assert.match(pkg.engines.node, /\^22\.19|>=24/)
 
-console.log('package-engines: PASS (dsh floor covers sessionProjections)')
+console.log('package-engines: PASS (dsh range covers 0.4.0-rc.1)')

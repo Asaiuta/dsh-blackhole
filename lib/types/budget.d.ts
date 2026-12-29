@@ -6,6 +6,8 @@ export interface BudgetCandidate {
     readonly text: string;
     readonly cost: number;
     readonly priority: number;
+    /** Higher tiers select before ordinary gain per token, newest first within a tier. */
+    readonly tier?: number;
     readonly gain?: number;
     readonly mandatory: boolean;
     readonly dependsOn: readonly string[];

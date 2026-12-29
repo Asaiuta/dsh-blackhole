@@ -1,8 +1,8 @@
 /** Parse, merge, and budget structured blackhole checkpoints without Markdown concatenation. */
 
 import { estimateEntryTokens } from './instant.ts'
-import { selectBudget } from './budget.ts'
-import { ruleWordPattern } from './requirements.ts'
+import { BudgetSelectionError, selectBudget } from './budget.ts'
+import { evidenceTier, selectResultBudget } from './checkpoint-budget.ts'
 import type { BudgetCandidate, BudgetCandidateKind, BudgetPlan } from './budget.ts'
 
 export const SUMMARY_SECTION_TITLES = [
@@ -11,6 +11,7 @@ export const SUMMARY_SECTION_TITLES = [
   'Commits',
   'Outstanding Context',
   'User Preferences',
+  'Revocations',
 ] as const
 
 export type SummarySectionName = typeof SUMMARY_SECTION_TITLES[number]
@@ -42,8 +43,6 @@ const WEIGHT_USER = 3
 const WEIGHT_ERROR = 3
 const WEIGHT_PROSE = 2
 const WEIGHT_ROW = 1
-/** Newest active constraints that are pinned; older ones compete as optional state. */
-const MANDATORY_CONSTRAINTS = 24
 /** An omission notice is a navigation hint, so it stays a few ranges long. */
 const MAX_OMISSION_RANGES = 6
 /** Per-line framing: one newline, which the estimator prices at most one token. */
@@ -55,6 +54,7 @@ const EMPTY_SECTIONS = (): Record<SummarySectionName, SummaryItem[]> => ({
   Commits: [],
   'Outstanding Context': [],
   'User Preferences': [],
+  Revocations: [],
 })
 
 const seqsIn = (text: string): number[] => {
@@ -66,7 +66,8 @@ const seqsIn = (text: string): number[] => {
   for (const match of text.matchAll(/\bseqs\s+(\d+)\s*-\s*(\d+)\b/g)) {
     const start = Number(match[1])
     const end = Number(match[2])
-    if (end - start <= 10_000) for (let seq = start; seq <= end; seq += 1) seqs.add(seq)
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end - start > 10_000) continue
+    for (let seq = start; seq <= end; seq += 1) seqs.add(seq)
   }
   return [...seqs].filter(Number.isSafeInteger).sort((a, b) => a - b)
 }
@@ -92,8 +93,11 @@ const makeItem = (section: string, text: string, index: number, weight?: number)
 const isKnownSection = (value: string): value is SummarySectionName =>
   (SUMMARY_SECTION_TITLES as readonly string[]).includes(value)
 
-const stripFooter = (text: string): string => text
-  .split(/\n\nThe conversation before this point has been compacted[\s\S]*$/)[0]
+const SHORT_RECALL_NOTE = 'Recall: search the session history or use #N.'
+
+/** A footer is a delimited paragraph, not a sentinel ending the entire stream. */
+export const stripFooter = (text: string): string => text
+  .replace(/(?:^|\n\n)(?:The conversation before this point has been compacted into the summary above\.[^\n]*|Recall: search the session history or use #N\.|Use recall to search the session history\.)(?=\n\n|$)/gu, '')
   .trim()
 
 const OMISSION_PREFIX = 'Omitted source:'
@@ -132,18 +136,27 @@ export function parseSummaryAst(text: string): SummaryAst {
     history.push(makeItem('history', pendingHeader + value, historyIndex++, historyWeight(value, role)))
     pendingHeader = ''
   }
-  for (const rawLine of clean.split('\n')) {
-    const value = rawLine.trim()
+  const lines = clean.split('\n')
+  for (let index = 0; index < lines.length; index++) {
+    const value = lines[index].trim()
     if (!value) continue
     // Sections render first and history after them, each block separated by
     // `---`. A block that does not open with a known section header is
     // history; without this reset it was absorbed into the previous section.
     if (value === '---') {
       active = 'history'
+      pendingHeader = ''
+      role = undefined
       continue
     }
     if (value.startsWith(OMISSION_PREFIX)) {
       omitted.push(...omissionRanges(value.slice(OMISSION_PREFIX.length)))
+      continue
+    }
+    // The instant compiler emits the source and its one-line diagnostic together.
+    if (value.startsWith('[tool_error]') && lines[index + 1]?.trim()) {
+      active = 'history'
+      pushHistory(`${value}\n${lines[++index].trim()}`)
       continue
     }
     const header = /^\[([^\]]+)\]$/.exec(value)
@@ -236,6 +249,7 @@ export function boundSummaryHistory(ast: SummaryAst, maxTokens: number): Summary
     cost: item.cost + LINE_COST,
     priority: item.priority,
     gain: (item.priority + 1) * (item.weight ?? WEIGHT_ROW),
+    tier: evidenceTier(item.text),
     mandatory: item.mandatory === true && item.kind !== 'pointer',
     dependsOn: [],
     sourceSeqs: item.sourceSeqs,
@@ -264,29 +278,24 @@ export function compactOmissionRanges(seqs: readonly number[], carried: readonly
   const ranges: [number, number][] = []
   for (const [start, end] of all) {
     const last = ranges.at(-1)
-    if (last !== undefined && start <= last[1] + 1) last[1] = Math.max(last[1], end)
+    // Alternating calls and results differ by two; paging over the intervening
+    // call costs nothing and avoids spending all six slots on adjacent pairs.
+    if (last !== undefined && start <= last[1] + 2) last[1] = Math.max(last[1], end)
     else ranges.push([start, end])
   }
-  while (ranges.length > MAX_OMISSION_RANGES) {
-    let narrowest = 0
-    for (let index = 1; index < ranges.length - 1; index += 1) {
-      const gap = ranges[index + 1][0] - ranges[index][1]
-      if (gap < ranges[narrowest + 1][0] - ranges[narrowest][1]) narrowest = index
-    }
-    ranges.splice(narrowest, 2, [ranges[narrowest][0], ranges[narrowest + 1][1]])
-  }
-  return ranges
+  if (ranges.length <= MAX_OMISSION_RANGES) return ranges
+  // Keep the widest gaps instead of splicing the narrowest one N times.
+  const cuts = ranges.slice(1).map(([start], index) => ({ index, gap: start - ranges[index][1] }))
+    .sort((a, b) => b.gap - a.gap || b.index - a.index)
+    .slice(0, MAX_OMISSION_RANGES - 1).map(cut => cut.index).sort((a, b) => a - b)
+  cuts.push(ranges.length - 1)
+  return cuts.map((end, index) => [ranges[index === 0 ? 0 : cuts[index - 1] + 1][0], ranges[end][1]])
 }
 
-const formatRanges = (ranges: readonly SeqRange[]): string =>
-  ranges.map(([start, end]) => start === end ? `seq ${start}` : `seqs ${start}-${end}`).join(', ')
-
-const CONSTRAINT_WORD_RE = ruleWordPattern(
-  ['不要', '禁止', '不得', '不许', '必须', '只能', '先别', '保持', '用中文', '不改'],
-  ["don[’']t", 'do not', 'never', 'must', 'only', 'avoid(?:s|ing)?', 'always'],
-)
-
-const constraintText = (text: string): boolean => CONSTRAINT_WORD_RE.test(text)
+function formatRanges(ranges: readonly SeqRange[]): string {
+  const spans = ranges.map(([start, end]) => start === end ? `seq ${start} (#${start})` : `seqs ${start}-${end} (#${start}-${end})`)
+  return `${OMISSION_PREFIX} ${spans.join(', ')}; recall #N or tool ranges (page, limit)`
+}
 
 /** Select and render a checkpoint in one pass; no post-render truncation. */
 export function renderSummaryAst(ast: SummaryAst, limit: number, footer: string): string {
@@ -307,17 +316,12 @@ export function renderSummaryAst(ast: SummaryAst, limit: number, footer: string)
       sourceSeqs: [],
       coverage: [section],
     })
-    const constraintIndexes = section === 'User Preferences'
-      ? items.flatMap((item, index) => constraintText(item.text) ? [index] : [])
-      : []
-    const pinnedConstraints = new Set(constraintIndexes.slice(-MANDATORY_CONSTRAINTS))
     items.forEach((item, index) => {
       const id = `item:${section}:${index}:${item.id}`
-      const constraint = section === 'User Preferences' && constraintText(item.text)
-      // The first goal is what the session was started for; later rounds only
-      // add scope. The newest constraints are pinned; a long tail of older ones
-      // competes as state instead of failing the whole compaction.
-      const isRequired = constraint && pinnedConstraints.has(index)
+      // The requirement fold already classified the user's rules. Do not
+      // reclassify them with a narrower vocabulary during budget selection.
+      const constraint = section === 'User Preferences' || section === 'Revocations'
+      const isRequired = constraint
         || index === 0 && section === 'Session Goal'
         || index === items.length - 1 && ['Session Goal', 'Files And Changes', 'Outstanding Context'].includes(section)
       candidates.push({
@@ -341,33 +345,17 @@ export function renderSummaryAst(ast: SummaryAst, limit: number, footer: string)
     cost: item.cost + LINE_COST,
     priority: item.priority,
     gain: (item.priority + 1) * (item.weight ?? WEIGHT_ROW),
+    tier: evidenceTier(item.text),
     mandatory: item.mandatory === true,
     dependsOn: [],
     sourceSeqs: item.sourceSeqs,
     coverage: ['history'],
   }))
-  // A `* result M` row is a fallback route: any selected row that already
-  // carries `-> result M` makes it redundant (see `coveredBy`).
-  const carriersByResult = new Map<number, string[]>()
-  for (const candidate of candidates) {
-    if (candidate.kind === 'pointer') continue
-    for (const match of candidate.text.matchAll(/-> result (\d+)/g)) {
-      const resultSeq = Number(match[1])
-      const ids = carriersByResult.get(resultSeq) ?? []
-      ids.push(candidate.id)
-      carriersByResult.set(resultSeq, ids)
-    }
-  }
-  candidates.forEach((candidate, index) => {
-    const resultSeq = candidate.kind === 'pointer' ? /^\* result (\d+)\b/u.exec(candidate.text)?.[1] : undefined
-    const carriers = resultSeq === undefined ? undefined : carriersByResult.get(Number(resultSeq))
-    if (carriers !== undefined) candidates[index] = { ...candidate, coveredBy: carriers }
-  })
-  candidates.push({
+  const withFooter = (text: string): BudgetCandidate[] => candidates.concat({
     id: 'footer',
     kind: 'footer',
-    text: footer,
-    cost: estimateEntryTokens(footer) + 8,
+    text,
+    cost: estimateEntryTokens(text) + 8,
     priority: 10_000,
     mandatory: true,
     dependsOn: [],
@@ -398,14 +386,15 @@ export function renderSummaryAst(ast: SummaryAst, limit: number, footer: string)
   }
 
   let plan: BudgetPlan
-  let selectedCandidates = candidates
+  let footerText = footer
   const selectionOptions = {
     omissionAlways: (ast.omitted?.length ?? 0) > 0,
     omissionFor: (omitted: readonly BudgetCandidate[]): BudgetCandidate | undefined => {
       const seqs = omitted.flatMap((candidate) => candidate.sourceSeqs)
       const ranges = compactOmissionRanges(seqs, ast.omitted)
       if (ranges.length === 0) return undefined
-      const text = `${OMISSION_PREFIX} ${formatRanges(ranges)}`
+      const full = formatRanges(ranges)
+      const text = estimateEntryTokens(full) <= limit / 8 ? full : formatRanges([[ranges[0][0], ranges.at(-1)![1]]])
       return {
         id: 'budget-omitted-span',
         kind: 'pointer',
@@ -421,55 +410,14 @@ export function renderSummaryAst(ast: SummaryAst, limit: number, footer: string)
     },
   }
   try {
-    plan = selectBudget(candidates, limit, selectionOptions)
+    plan = selectResultBudget(withFooter(footerText), limit, selectionOptions)
   } catch (error) {
-    if (!(error instanceof Error) || !error.message.includes('candidate footer exceeds')) throw error
-    const shortFooter = 'Recall: search the session history or use #N.'
-    selectedCandidates = candidates.filter((candidate) => candidate.id !== 'footer').concat({
-      id: 'footer',
-      kind: 'footer',
-      text: shortFooter,
-      cost: estimateEntryTokens(shortFooter) + 4,
-      priority: 10_000,
-      mandatory: true,
-      dependsOn: [],
-      sourceSeqs: [],
-      coverage: ['recall'],
-    })
-    plan = selectBudget(selectedCandidates, limit, selectionOptions)
+    if (!(error instanceof BudgetSelectionError)) throw error
+    footerText = SHORT_RECALL_NOTE
+    plan = selectResultBudget(withFooter(footerText), limit, selectionOptions)
   }
-  let footerText = String(plan.selected.find((candidate) => candidate.id === 'footer')?.text ?? footer)
-  let output = render(plan.selected, footerText)
-  // Costs intentionally include framing slack. Keep a final assertion against
-  // the same estimator so the public cap is never exceeded by separators.
-  if (estimateEntryTokens(output) > limit) {
-    const optional = plan.selected.filter((candidate) => !candidate.mandatory
-      && !candidate.id.startsWith('header:')
-      && candidate.id !== 'budget-omitted-span')
-      .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id))
-    const removed = new Set<string>()
-    while (estimateEntryTokens(output) > limit && optional.length > 0) {
-      const candidate = optional.shift()!
-      removed.add(candidate.id)
-      const selected = plan.selected.filter((entry) => !removed.has(entry.id))
-      output = render(selected, footerText)
-    }
-    if (estimateEntryTokens(output) > limit) {
-      // The compact recall footer is the only valid last resort once optional
-      // evidence is gone. Mandatory state remains intact or selection errors.
-      const shortFooter = 'Use recall to search the session history.'
-      const footerCandidate = selectedCandidates.find((candidate) => candidate.id === 'footer')!
-      const replacement = { ...footerCandidate, text: shortFooter, cost: estimateEntryTokens(shortFooter) + 2 }
-      selectedCandidates = selectedCandidates.filter((candidate) => candidate.id !== 'footer').concat(replacement)
-      plan = selectBudget(selectedCandidates, limit, selectionOptions)
-      footerText = shortFooter
-      output = render(plan.selected, footerText)
-    }
-  }
-  if (estimateEntryTokens(output) > limit) {
-    const error = new Error(`mandatory checkpoint content exceeds the ${limit}-token budget`)
-    Object.assign(error, { code: 'CONSTRAINT_BUDGET_EXCEEDED' })
-    throw error
-  }
+  // Never trim after selection: removing a carrier here would orphan a result.
+  const output = render(plan.selected, footerText)
+  if (estimateEntryTokens(output) > limit) throw new BudgetSelectionError('state', 'rendered-checkpoint', limit)
   return output
 }

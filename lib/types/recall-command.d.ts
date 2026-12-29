@@ -3,7 +3,7 @@
  *
  * The command registry is structural on purpose: dsh-commands is not a hard
  * dependency of this backend, but full DSH profiles can provide it at runtime.
- * OM memory-id handling is deliberately exposed as a TODO response here.
+ * Memory IDs and OM commands share the same source-addressed recall core.
  */
 import type { RecallQuery, RecallSession } from './recall.ts';
 export interface RecallCommandInvocation {

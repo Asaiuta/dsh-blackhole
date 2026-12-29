@@ -13,6 +13,7 @@ export type RecallMode = 'hybrid' | 'file' | 'touched';
 export interface RecallEvent {
     readonly seq: number;
     readonly type?: string;
+    readonly ignorable?: boolean;
     readonly data?: unknown;
 }
 export interface RecallSession {
@@ -57,13 +58,10 @@ export interface RecallResult {
     readonly page: number;
     readonly totalPages: number;
 }
-/**
- * OM memory ids are intentionally reserved for a future ledger integration.
- * Keeping the predicate here lets the tool/command fail clearly instead of
- * silently treating an OM id as an ordinary transcript search.
- */
+/** Legacy bare-ID predicate; OM query resolution lives in the memory ledger. */
 export declare const isOmMemoryId: (query: string | undefined) => boolean;
-export declare const OM_RECALL_TODO: string;
+/** @deprecated Retained for callers that imported the former placeholder. */
+export declare const OM_RECALL_TODO = "OM \u56DE\u8BFB\u5DF2\u652F\u6301 observation/reflection ID\u3002\u8BF7\u4F7F\u7528 om:list\u3001om:status \u6216 om:<12 \u4F4D ID>\u3002";
 export interface RecallToolDefinition {
     readonly name: 'recall';
     readonly description: string;

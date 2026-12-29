@@ -7,8 +7,11 @@
 
 import {
   SUMMARY_SECTION_TITLES, boundSummaryHistory, mergeSummaryAst, parseSummaryAst, renderSummaryAst, summaryHistoryFromEntries,
-  withSectionItems,
+  compactOmissionRanges, stripFooter, withSectionItems,
 } from './checkpoint-ast.ts'
+import type { SummaryAst } from './checkpoint-ast.ts'
+import { parseCheckpointState, renderCheckpointRequirement } from './checkpoint-state.ts'
+import { isCheckpointSource } from './instant.ts'
 import { collectRequirementStates, foldRequirements, PREFERENCE_WORD_RE } from './requirements.ts'
 import type { Requirement } from './requirements.ts'
 import { isHarnessContextSource, isTransientContextSource } from './message-sources.ts'
@@ -174,8 +177,7 @@ export function normalizeBlackholeMessages(
     // `previousCheckpointSummary()` below. rc.2 registers the
     // `compact-checkpoint` source kind; the legacy free-form marker stays.
     const source = message.source
-    if (source?.kind === 'compact-checkpoint') return
-    if (source?.kind === 'plugin' && source?.plugin === 'compact') return
+    if (isCheckpointSource(source)) return
     if (message.role === 'system' || message.role === 'developer' || isTransientContextSource(source)) return
     const seq = seqs[messageIndex] ?? -1
     // rc.2 promotes tool results to first-class tool-role messages; the
@@ -347,6 +349,17 @@ const extractOutstanding = (blocks: readonly NormalizedBlackholeBlock[]): string
 
 const SEQ_SUFFIX_RE = /\s*\(seq (\d+)\)$/u
 
+function carriedRequirements(ast: SummaryAst): Requirement[] {
+  return (['User Preferences', 'Revocations'] as const).flatMap(section => ast.sections[section].map(item => {
+    const sourceSeq = Number(SEQ_SUFFIX_RE.exec(item.text)?.[1] ?? -1)
+    const text = item.text.replace(SEQ_SUFFIX_RE, '')
+    const kind = section === 'Revocations' ? 'revocation' : PREFERENCE_WORD_RE.test(text) ? 'preference' : 'constraint'
+    return { id: item.id, kind, text, sourceSeq, status: 'active', evidence: item.sourceSeqs }
+  }))
+}
+
+const ruleText = (rule: Requirement): string => `${rule.text}${seqLabel(rule.sourceSeq)}`
+
 /**
  * User Preferences as a folded requirement state rather than a regex scrape.
  *
@@ -358,17 +371,11 @@ const SEQ_SUFFIX_RE = /\s*\(seq (\d+)\)$/u
  * (`现在可以改测试了`) closes a constraint recorded by an earlier checkpoint.
  */
 const foldPreferences = (
-  carried: readonly string[],
+  previous: SummaryAst,
   messages: readonly BlackholeMessage[],
   seqs: readonly number[],
   noisePatterns: readonly RegExp[],
-): string[] => {
-  const prior: Requirement[] = carried.map((value) => {
-    const sourceSeq = Number(SEQ_SUFFIX_RE.exec(value)?.[1] ?? -1)
-    const text = value.replace(SEQ_SUFFIX_RE, '')
-    const kind = PREFERENCE_WORD_RE.test(text) ? 'preference' : 'constraint'
-    return { id: `carried:${kind}:${text}`, kind, text, sourceSeq, status: 'active', evidence: [] }
-  })
+): { preferences: string[]; revocations: string[] } => {
   const patterns = noisePatterns.length > 0 ? noisePatterns : [DEFAULT_NOISE_XML]
   const fresh = collectRequirementStates(messages.map((message, index) => ({
     seq: seqs[index] ?? -1,
@@ -383,18 +390,19 @@ const foldPreferences = (
       }),
     },
   })))
-  const active = foldRequirements([...prior, ...fresh])
-    .filter((requirement) => requirement.status === 'active'
-      && (requirement.kind === 'constraint' || requirement.kind === 'preference'))
   const latest = new Map<string, Requirement>()
-  for (const requirement of active) {
-    const key = requirement.text.replace(/\s+/gu, ' ').trim().toLocaleLowerCase()
+  for (const rule of foldRequirements([...carriedRequirements(previous), ...fresh])) {
+    // A delta can revoke a rule that only exists in a frozen earlier segment.
+    if (rule.kind === 'goal' || (rule.kind !== 'revocation' && rule.status !== 'active')) continue
+    const key = `${rule.kind}:${rule.text.replace(/\s+/gu, ' ').trim().toLocaleLowerCase()}`
     latest.delete(key)
-    latest.set(key, requirement)
+    latest.set(key, rule)
   }
-  return [...latest.values()]
-    .sort((a, b) => a.sourceSeq - b.sourceSeq)
-    .map((requirement) => `${clip(requirement.text, 180)}${seqLabel(requirement.sourceSeq)}`)
+  const rules = [...latest.values()]
+  return {
+    preferences: rules.filter(rule => rule.kind !== 'revocation').map(ruleText),
+    revocations: rules.filter(rule => rule.kind === 'revocation').map(ruleText),
+  }
 }
 
 const renderBrief = (blocks: readonly NormalizedBlackholeBlock[]): string => {
@@ -429,13 +437,6 @@ const renderBrief = (blocks: readonly NormalizedBlackholeBlock[]): string => {
 const section = (title: string, items: readonly string[]): string =>
   items.length === 0 ? '' : `[${title}]\n${items.join('\n')}`
 
-const stripPreviousNoise = (text: string): string => text
-  .split(/\n\n+/)
-  .filter((paragraph) => !paragraph.includes('The conversation before this point has been compacted'))
-  .filter((paragraph) => !/^## (?:Reflections|Observations)/m.test(paragraph))
-  .join('\n\n')
-  .trim()
-
 /** Compile a blackhole-style structured summary with a durable recall footer. */
 export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
   const normalized = filterBlackholeNoise(normalizeBlackholeMessages(input.messages, input.seqs), input.noisePatterns)
@@ -450,27 +451,27 @@ export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
     section('Outstanding Context', extractOutstanding(normalized)),
     freshBrief,
   ].filter(Boolean).join('\n\n---\n\n')
-  const previous = input.previousSummary ? parseSummaryAst(stripPreviousNoise(input.previousSummary)) : parseSummaryAst('')
+  const previous = parseSummaryAst(input.previousSummary ?? '')
   const parsedFresh = parseSummaryAst(fresh)
   const userSeqs = normalized.flatMap((block) => block.kind === 'user' ? [block.seq] : [])
-  const preferences = foldPreferences(
-    previous.sections['User Preferences'].map((item) => item.text),
+  const { preferences, revocations } = foldPreferences(
+    previous,
     input.messages,
     input.seqs ?? [],
     input.noisePatterns ?? [],
   )
-  const freshAst = withSectionItems(input.briefEntries === undefined
+  const freshAst = input.briefEntries === undefined
     ? parsedFresh
     : {
       ...parsedFresh,
       history: [...parsedFresh.history, ...summaryHistoryFromEntries(input.briefEntries, [], userSeqs)],
-    }, 'User Preferences', preferences)
+    }
   // `briefEntries` carries the whole fresh region as history, so the prose is
   // legitimately empty in that mode: the emptiness check has to look at the AST,
   // not at the prose, or every instant compile returns nothing.
   const emptyFresh = freshAst.history.length === 0
     && SUMMARY_SECTION_TITLES.every((title) => freshAst.sections[title].length === 0)
-  if (!input.previousSummary && emptyFresh) return ''
+  if (!input.previousSummary && emptyFresh && !preferences.length && !revocations.length) return ''
   let previousForMerge = previous
   if (input.activeGoal !== undefined) {
     const priorGoal = previous.sections['Session Goal'].at(-1)
@@ -491,29 +492,49 @@ export function compileBlackholeSummary(input: BlackholeSummaryInput): string {
   }
   // The folded preference list already contains the carried items (minus the
   // revoked ones), so the previous section must not be merged back in.
-  const merged = mergeSummaryAst(withSectionItems(previousForMerge, 'User Preferences', []), freshAst)
-  const limit = Math.max(64, input.maxTokens ?? 8192)
+  const combined = mergeSummaryAst(previousForMerge, freshAst)
+  const merged = withSectionItems(withSectionItems(combined, 'User Preferences', preferences), 'Revocations', revocations)
+  const limit = input.maxTokens ?? 8192
   const bounded = input.activeGoal === undefined
     ? merged
     : boundSummaryHistory(merged, Math.min(1024, Math.max(64, Math.floor(limit * 0.15))))
   return renderSummaryAst(bounded, limit, BLACKHOLE_RECALL_NOTE)
 }
 
-/** Pull the latest previous compact checkpoint text from a DSH message list. */
-export function previousCheckpointSummary(messages: readonly BlackholeMessage[]): string | undefined {
-  for (const message of [...messages].reverse()) {
-    // rc.2 registers the `compact-checkpoint` source kind; the legacy
-    // free-form `kind: 'plugin'` + `plugin: 'compact'` marker stays as a
-    // fallback for sessions written by older harness revisions.
-    const source = message.source
-    if (source?.kind === 'compact-checkpoint') {
-      const text = flattenText(message.content)
-      if (text.trim()) return text
-      continue
-    }
-    if (source?.kind !== 'plugin' || source?.plugin !== 'compact') continue
-    const text = flattenText(message.content)
-    if (text.trim()) return text
+/** Remove only the enclosing frame. A quoted tag inside the summary is data. */
+function checkpointBody(message: BlackholeMessage): string {
+  const text = flattenText(message.content).replaceAll('\r', '').trim()
+  const frame = /^(?:This is an automatically generated checkpoint [^\n]*\n+)?<compacted-summary>([\s\S]*)<\/compacted-summary>$/u.exec(text)
+  return stripFooter(frame?.[1].trim() ?? text)
+}
+
+/** Project the rule vocabulary only when the user switched local formats. */
+function localBody(text: string, target: 'blackhole' | 'index' | 'ledger'): string {
+  if (target !== 'blackhole') {
+    if (!/^(?:\[(?:Session Goal|Files And Changes|Commits|Outstanding Context|User Preferences|Revocations)\]|Omitted source:|\* result \d+)/u.test(text)) return text
+    const ast = parseSummaryAst(text)
+    const goals = ast.sections['Session Goal'].map(item => `U [goal] ${item.text}`)
+    const rules = carriedRequirements(ast).map(renderCheckpointRequirement)
+    const spans = compactOmissionRanges(ast.history.flatMap(item => item.sourceSeqs), ast.omitted)
+    const routes = spans.map(([a, b]) => `#omitted: seqs ${a}-${b}; recall #${a}-${b} (tool results; page, limit)`)
+    return [...goals, ...rules, ...routes].join('\n')
   }
-  return undefined
+  if (!/^## (?:用户要求|结果索引|关键事实|写入时间线|结论与数字)（/u.test(text)) return text
+  const { requirements } = parseCheckpointState(text)
+  const facts = text.split('\n').filter(line => !/^U /u.test(line)).join('\n')
+  return [
+    section('Session Goal', requirements.filter(rule => rule.kind === 'goal').map(ruleText)),
+    section('User Preferences', requirements.filter(rule => rule.kind === 'constraint' || rule.kind === 'preference').map(ruleText)),
+    section('Revocations', requirements.filter(rule => rule.kind === 'revocation').map(ruleText)),
+    facts,
+  ].filter(Boolean).join('\n\n---\n\n')
+}
+
+/** Surface order is authoritative: a checkpoint's own event can postdate a later delta. */
+export function previousCheckpointSummary(
+  messages: readonly BlackholeMessage[], target: 'blackhole' | 'index' | 'ledger' = 'blackhole',
+): string | undefined {
+  const bodies = messages.filter(message => isCheckpointSource(message.source))
+    .map(checkpointBody).filter(Boolean).map(body => localBody(body, target)).filter(Boolean)
+  return bodies.length ? [...new Set(bodies)].join('\n\n---\n\n') : undefined
 }

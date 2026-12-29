@@ -58,7 +58,7 @@ export interface ModePreview {
 }
 /** Knobs the engine supplies so the demo matches the live configuration. */
 export interface ModePreviewOptions {
-    /** Compiler options in effect (the same object `instantSummarize` uses). */
+    /** Compiler options in effect for real local checkpoints. */
     instant: InstantCompileOptions;
     /** Ledger budgets in effect. */
     ledger: ResolvedLedgerOptions;

@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.6.0-dev.5 — DSH 0.4.0-rc.1 adaptation
+
+- Raise the declared range to `>=0.4.0-rc.1 <0.5.0`; dev dependencies move to 0.4.0-rc.1 (`cordis ^4.3.0`, `schemastery ^3.21.0`) and `@deepseek-ai/dsh-scope` is added.
+- Accept 0.4's `RequestMessage` summarizer input and its required `inputTokens`; hybrid region lookup resolves only string-id messages; the native summary path estimates id-less request inputs with `estimateContent` + `ROLE_OVERHEAD`.
+- Replace the removed `agentCarrier` with `scopeTarget` from `@deepseek-ai/dsh-scope` for observational-memory scope checks.
+- Re-align `preset-standard` with the 0.4 official preset: add `progress-updates` and replace the removed `delegation` group / workflow rows with the top-level subagent tools. The baseline check now reads the 0.4 asar layout under `dsh/node_modules/`.
+- Update test fixtures for 0.4's fork `parentSource.continuation` materialization, `inputTokens`, `resolveModelInfo`, removed `compactionRetries` and new pressure fields. The complete offline runner contains 42 suites.
+
+## 0.6.0-dev.4 — local candidate, clause protection and memory inspection
+
+- Accept explanatory text beside complete declared memory tool calls without treating that text as evidence. Keep unknown tools, unsupported blocks, truncated streams and incomplete batches rejected atomically.
+- Separate missing-tool, unknown-tool, unsupported-block and invalid-JSON diagnostics using fixed names and bounded counts; never expose model text or malformed arguments through parser errors.
+- Give each memory stage its exact empty-batch tool example and add production-worker regressions for mixed output and diagnostic privacy.
+
+- Default to 8,192 source tokens before extraction, 32,768 before consolidation and 16,384 for both batch input and pool cleanup. Keep the 2,048-token projection cap and respect saved settings and preset overrides.
+- Match revocations against case- and space-sensitive targets, including short switches. Recognize 改 and 修改 as equivalent actions and retire reflections backed by corrected evidence.
+- Index revocations by target and rebuild overflow rules from confirmed user events without increasing model-output limits. Keep source references in place of oversized prompt lines.
+- Share model catalogs by provider across routes. Load session memory only on expansion, show save and visibility states beside each record, and block repeat submissions after an unconfirmed run.
+- Verify concurrent sessions through one storage slot per check.
+- Process oversized sources across bounded batches and commit them only after every part completes. Keep retry available while background work is idle.
+- Refresh memory status after settings changes, preserve the selected session, and place internal counters and sample output behind disclosure controls.
+
+- Adopt OM v2 records and markers without a v1 migration path. Generate source-addressed user constraint/preference pins in the host; ordinary and critical facts no longer inherit whole-message protection.
+- Validate targeted user revocations, including ordered clauses and same-batch constraint pins. Keep ordinary staged supersession and forged/forward constraint references rejected atomically.
+- Preserve specific protected support when refining reflections; critical becomes retention priority rather than an absolute lock.
+- Confirm complete log prefixes through the active persistence provider. Add read-only, scoped session/record inspection with committed, confirmed and current projected-surface visibility kept distinct.
+- Add explicit-session memory browsing, bounded pagination, pending/error/actual model usage, and a coalesced bounded run-now action. Reads never start model work; only busy views poll.
+- Extend actual-component and real-store regressions; the runner contains 42 offline suites. This candidate is unpublished, with OM disabled by default.
+
+## 0.6.0-dev.3 — local candidate, OM settings
+
+- Add independent OM controls to Context compaction Settings: enable, shared and per-stage models, ordered explicit fallbacks, output/input/projection budgets and scheduling.
+- Reuse model suggestions while retaining manual identifiers, labelled controls, draft preservation, write serialization, timeout and stale-response protection.
+- Persist a separate host-wide OM override; restore each preset's YAML without changing round/summary settings or compaction mode.
+- Apply OM changes to loaded engines, cancel replaced owners, remove runtime hooks and prevent late imports, writes or projections. Native recall follows enable/disable with rollback on registration or persistence failure.
+- Add production-path settings and hot-switch regression coverage. The complete offline runner contains 39 suites; this candidate remains unpublished and OM defaults off.
+
+## 0.6.0-dev.2 — local candidate, phase 2
+
+- Add opt-in single-session observational memory with strict source-addressed observation/reflection/drop records, complete source cursors and immutable historical evidence.
+- Use DSH ignorable plugin records; confirm storage with per-session flush and exact same-provider readback. Pending records retry confirmation without repeating model calls.
+- Add bounded independent Observer/Reflector/Dropper tool-call workers, explicit model candidates, deadlines, cancellation, lease/generation isolation and agent-scope filtering.
+- Version inactive repeated facts so old tombstones do not swallow reassertions; require source-checked user revocations before superseding protected constraints/preferences.
+- Append one bounded current memory projection to native and all local summaries; retain original summarization for unobserved history and preserve exact native raw output.
+- Implement memory ID/status/list recall and reverse source links, including dropped/superseded records, scope, missing evidence, collisions and output bounds. Native mode registers recall when memory is enabled.
+- Add nine production-path suites; the complete offline runner contains 38 suites. This candidate is not published and does not enable paid workers by default.
+
+## Unreleased — phase 1
+
+- Add completed-turn compaction with opt-in `roundInterval` and complete recent-turn retention through `retainRounds`. Keep official pressure, model-switch, overflow and manual behavior.
+- Rebuild periods from durable turn markers and landed replacements; preserve resume, isolate fork counters and keep tool-call/result boundaries balanced.
+- Add persisted host-wide settings, strict HTTP validation, model suggestions and restoration of per-preset defaults without rewriting YAML.
+- Add custom native summary routing through the official helper, immutable snapshots, known-window budget estimates and bounded/cancellable model lookup. Lazy-load the helper to keep its schema dependency out of default startup.
+- Add labelled Settings controls, preserved drafts, shared write serialization, timeouts and stale-response protection.
+- Add five offline suites for runtime settings, round selection, real engine integration, native model routing and client interactions; keep the original 24 suites.
+
 ## 0.5.2
 
 - **The engine constructs on the 0.2.2 host again.** `RoutingCompactionEngine`

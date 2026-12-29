@@ -2,6 +2,8 @@
 import z from '@deepseek-ai/schemastery'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
+import { MemoryConfigSchema } from './om/config.ts'
+import type { MemoryConfig } from './om/types.ts'
 
 /** Endpoint shape retained for standalone protocol utilities, not the mounted engine. */
 export interface ResponsesEndpointConfig {
@@ -90,7 +92,7 @@ export const CHECKPOINT_FORMATS: readonly CheckpointFormat[] = ['blackhole', 'le
 export interface CompilerCompactionConfig {
   /** Token floor for the compiled checkpoint (scaled up by checkpointScale). Default 8192. */
   compileMaxTokens?: number
-  /** Checkpoint cap = max(compileMaxTokens, shadowed tokens x scale), ceilinged at checkpointCap. Default 0.1. */
+  /** Optional scaling by source size, bounded by checkpointCap. Default 0 (fixed budget). */
   checkpointScale?: number
   /** Hard ceiling for the compiled checkpoint size in tokens. Default 65536. */
   checkpointCap?: number
@@ -129,6 +131,14 @@ export interface CompilerCompactionConfig {
 /** Local budgets plus official policy fields. Old routing fields are accepted but inert. */
 export interface HybridCompactionConfig extends BasicCompactionConfig, CompilerCompactionConfig {
   stateDir?: string
+  /** Optional single-session observational memory; explicitly disabled by default. */
+  memory?: MemoryConfig | null
+  /** Completed execution rounds between automatic compactions; 0 disables. */
+  roundInterval?: number
+  /** Complete recent rounds retained by round-triggered compaction. Default 1. */
+  retainRounds?: number
+  /** Local round compaction can freeze this much prior context. Zero forces a full merge. */
+  frozenPrefixTokens?: number
   /** @deprecated Select a mode explicitly in Settings. */
   fallbackMode?: CompactionFallbackMode
   /** @deprecated Select a mode explicitly in Settings. */
@@ -164,6 +174,10 @@ export interface HybridCompactionConfig extends BasicCompactionConfig, CompilerC
 export const HybridCompactionConfigSchema = z.object({
   ...BasicCompactionEngine.Config.dict,
   stateDir: z.string(),
+  memory: MemoryConfigSchema,
+  roundInterval: z.number().step(1).min(0).max(10_000),
+  retainRounds: z.number().step(1).min(0).max(10_000),
+  frozenPrefixTokens: z.number().step(1).min(0),
   // Existing YAML remains loadable, but only a new settings-page selection
   // opts into local compaction. These fields never select a backend.
   endpoints: z.array(endpointSchema),
@@ -192,8 +206,8 @@ export const HybridCompactionConfigSchema = z.object({
   requirementChars: z.number().step(1).min(1),
   /** Token floor for the compiled checkpoint. Default 8192. */
   compileMaxTokens: z.number().step(1).min(1),
-  /** Checkpoint scale factor on the shadowed token count. Default 0.1. */
-  checkpointScale: z.number().min(0.01).max(1),
+  /** Zero keeps checkpoint costs independent of source length. */
+  checkpointScale: z.number().min(0).max(1),
   /** Hard ceiling for the compiled checkpoint. Default 65536. */
   checkpointCap: z.number().step(1).min(1),
   /** Per-text-block token budget for assistant text. Default 512. */

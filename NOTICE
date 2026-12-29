@@ -8,5 +8,17 @@ This product includes software derived from:
   Copyright (c) 2026 algal
   Licensed under the MIT License.
 
+The custom summary module also bundles selected exported helper sources from:
+
+  DeepSeek Harness (@deepseek-ai/dsh-compaction-basic and dsh-util-values)
+  https://github.com/deepseek-ai/deepseek-harness
+  Copyright (c) 2026 DeepSeek
+  Licensed under the MIT License.
+
+  Zod
+  https://github.com/colinhacks/zod
+  Copyright (c) 2025 Colin McDonnell
+  Licensed under the MIT License.
+
 The full text of the MIT License covering this distribution is in the
 LICENSE file.

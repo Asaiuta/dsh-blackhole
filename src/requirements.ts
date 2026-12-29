@@ -84,8 +84,13 @@ const ENUMERATED_RE = /^\s*\d+[.)]\s*\S/u
  */
 const WHOLE_MESSAGE_CHARS = 120
 
+/** OM compares literal targets; local compilers keep their compact whitespace policy. */
+export function literalRequirementSentences(text: string): string[] {
+  return (text.match(SENTENCE_RE) ?? []).map(sentence => sentence.trim()).filter(Boolean)
+}
+
 export function splitRequirementSentences(text: string): string[] {
-  return (text.match(SENTENCE_RE) ?? []).map((sentence) => clean(sentence)).filter(Boolean)
+  return literalRequirementSentences(text).map(clean)
 }
 
 const makeRequirement = (kind: RequirementKind, text: string, sourceSeq: number): Requirement => ({

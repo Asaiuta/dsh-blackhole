@@ -89,6 +89,33 @@ assert.equal(drilled.entries.length, 1, '#N returns exactly one entry')
 assert.equal(drilled.entries[0].seq, 11, '#N addresses the requested seq')
 assert.match(drilled.text, /entry 11/u, 'the expanded entry carries its own text')
 
+// A large numeric span is not a request to expand or index the whole transcript.
+const derived = []
+const sparse = {
+  events: [0, 70, 80, Number.MAX_SAFE_INTEGER].map(seq => ({ seq, type: 'tool/result' })),
+  deriveEventMessage({ seq }) {
+    derived.push(seq)
+    return { role: 'tool', content: [{ type: 'text', text: `evidence ${seq}` }] }
+  },
+}
+const range = recallSession(sparse, { query: `#1-${Number.MAX_SAFE_INTEGER}`, page: 3, limit: 1 })
+assert.deepEqual(derived, [Number.MAX_SAFE_INTEGER], 'only the selected tool result was rendered')
+assert.equal(range.total, 3)
+assert.equal(range.page, 3)
+assert.equal(range.totalPages, 3)
+assert.match(range.text, /evidence 9007199254740991/)
+assert.equal(recallSession(sparse, { query: '#1-69' }).total, 0)
+assert.equal(recallSession(sparse, { query: '#0-80', page: Number.MAX_SAFE_INTEGER }).entries.length, 0)
+assert.deepEqual(derived, [Number.MAX_SAFE_INTEGER], 'empty pages do not read result bodies')
+let seqReads = 0
+const history = Array.from({ length: 4096 }, (_, i) => ({
+  type: 'tool/result',
+  get seq() { seqReads++; return i * 1000 },
+}))
+const narrow = recallSession({ ...sparse, events: history }, { query: '#2001000-2002000' })
+assert.deepEqual(narrow.entries.map(entry => entry.seq), [2001000, 2002000])
+assert.ok(seqReads < 100, `a two-result window scanned unrelated history (${seqReads} seq reads)`)
+
 // --- 4. a stale cache is rebuilt, not trusted ---------------------------
 // The cache cannot be corrupted through the public surface, so the equivalent
 // hazard is exercised: the same session id with replaced event objects (a

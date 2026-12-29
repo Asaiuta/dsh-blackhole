@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {
+  adaptRecallSession,
   createRecallCommand,
   createRecallTool,
   extractRecallFileOperations,
@@ -146,6 +147,51 @@ assert.doesNotMatch(exactEntry.text, /const parser = broken;/)
 assert.equal(recallSession(session, { query: 'SecretNeedle' }).text.includes(generatedContent), false)
 console.log('OK: #N expands exactly one durable entry')
 console.log('OK: ordinary and #N views redact full Write bodies while file search remains available')
+
+// A replacement changes the model surface, not durable tool-result addresses.
+const toolResult = (seq, text, isError = false) => ({
+  seq, type: 'tool/result', surfaceOp: 'append',
+  data: { message: { role: 'tool', toolCallId: `call-${seq}`, isError, content: [{ type: 'text', text }] } },
+})
+const checkpoint = (seq, startSeq, endSeq) => ({
+  seq, type: 'user/message', surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: [startSeq, endSeq],
+  data: { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'summary only' }] },
+})
+const forkEvents = [
+  toolResult(0, 'inherited result'), checkpoint(1, 0, 0), { seq: 2, type: 'session/end-seed' },
+  toolResult(3, 'child failed', true), checkpoint(4, 1, 3), toolResult(5, 'outside branch'),
+  toolResult(6, 'last result'), toolResult(7, 'beyond cutoff'),
+]
+const fork = adaptRecallSession({ snapshotEvents: () => forkEvents, lineageSeqs: [0, 1, 2, 3, 4, 6, 7] })
+const firstRange = recallSession(fork, { query: '#0-6', limit: 2 })
+assert.deepEqual(firstRange.entries.map(entry => entry.seq), [0, 3])
+assert.equal(firstRange.total, 3)
+assert.equal(firstRange.totalPages, 2)
+assert.match(firstRange.text, /#0 .*inherited result/)
+assert.match(firstRange.text, /#3 .*error.*child failed/)
+assert.match(firstRange.text, /page:2 limit:2/)
+assert.doesNotMatch(firstRange.text, /outside branch|summary only|beyond cutoff/)
+const pageTwo = await createRecallTool(() => fork).execute({ query: '#0-6', page: 2, limit: 2 }, {})
+assert.match(pageTwo.text, /#6 .*last result/)
+assert.doesNotMatch(pageTwo.text, /outside branch|inherited result|child failed/)
+assert.deepEqual(recallSession(fork, { query: '#0-6', scope: 'all', offset: 2 }).entries.map(e => e.seq), [5, 6])
+assert.match(recallSession(fork, { query: '#0-6', scope: 'all', offset: 1, limit: 2 }).text, /offset:3 limit:2 scope:all/)
+assert.equal(recallSession(fork, { query: '#5-5' }).total, 0)
+assert.match(recallSession(fork, { query: '#5' }).text, /outside the selected scope/)
+assert.match(recallSession(fork, { query: '#3' }).text, /child failed/)
+assert.deepEqual(recallSession(session, { query: '#2-2' }).entries.map(e => e.seq), [2])
+assert.equal(recallSession(session, { mode: 'touched', query: '#0-7' }).text, recallSession(session, { mode: 'touched' }).text)
+assert.match(recallSession(fork, { query: '#6-0' }).text, /Invalid recall range/)
+assert.match(recallSession(fork, { query: '#0-9007199254740992' }).text, /Invalid recall range/)
+const unicodeRanges = adaptRecallSession({ events: Array.from({ length: 101 }, (_, i) => toolResult(i, '界🧶'.repeat(400))) })
+const crowded = recallSession(unicodeRanges, { query: '#0-100', limit: 10000 })
+assert.equal(crowded.entries.length, 100)
+assert.equal(crowded.totalPages, 2)
+assert.ok(Buffer.byteLength(crowded.text) <= 50 * 1024)
+assert.match(crowded.text, /#99 .*界🧶/)
+assert.match(crowded.text, /page:2 limit:100/)
+assert.ok(crowded.text.isWellFormed())
+console.log('OK: #A-B lists scoped historical tool results, preserving page boundaries and UTF-8 addresses')
 
 const wrappedRegex = recallSession(session, { query: '/secretneedle/', mode: 'file' })
 assert.deepEqual(wrappedRegex.entries.map((entry) => entry.seq), [3])
@@ -415,13 +461,14 @@ console.log('OK: full file output is capped by UTF-8 bytes without splitting cha
 assert.equal(isOmMemoryId('abcdef123456'), true)
 assert.equal(isOmMemoryId('ABCDEF123456'), false)
 const om = recallSession(session, { query: 'abcdef123456' })
-assert.equal(om.text, OM_RECALL_TODO)
-assert.equal(recallSession(session, { query: 'abcdef123456', mode: 'touched' }).text, OM_RECALL_TODO)
-assert.equal(recallSession({
+assert.match(om.text, /OM memory abcdef123456 not found/)
+assert.notEqual(om.text, OM_RECALL_TODO)
+assert.match(recallSession(session, { query: 'abcdef123456', mode: 'touched' }).text, /OM memory abcdef123456 not found/)
+assert.match(recallSession({
   events: [{ seq: 0 }],
   deriveEventMessage() { throw new Error('OM lookup must not index the session') },
-}, { query: 'abcdef123456' }).text, OM_RECALL_TODO)
-console.log('OK: exact lowercase OM ids return the explicit integration TODO')
+}, { query: 'abcdef123456' }).text, /OM memory abcdef123456 not found/)
+console.log('OK: exact lowercase OM ids use source-addressed lookup without indexing unrelated transcript')
 
 const parsedCommand = parseRecallCommandInput(' SecretNeedle MODE:FILE SCOPE:ALL PAGE:2 offset:5 limit:3 ')
 assert.deepEqual(parsedCommand, {
@@ -433,7 +480,8 @@ const commandResult = await command.handler({ rawInput: 'SecretNeedle mode:file'
 assert.equal(commandResult.kind, 'success')
 assert.match(commandResult.text, /#3/)
 const commandOm = await command.handler({ rawInput: 'abcdef123456', agent: { session } })
-assert.deepEqual(commandOm, { kind: 'success', text: OM_RECALL_TODO })
+assert.equal(commandOm.kind, 'success')
+assert.match(commandOm.text, /OM memory abcdef123456 not found/)
 assert.deepEqual(await command.handler({ rawInput: '', agent: {} }), {
   kind: 'error', text: '当前没有可用于回读的会话。',
 })
@@ -446,7 +494,7 @@ const disposeCommand = registerRecallCommand({ register(definition) {
 disposeCommand()
 assert.equal(commandRegistered, true)
 assert.equal(commandDisposed, true)
-console.log('OK: /blackhole-recall parsing, execution, OM TODO, and registry seam')
+console.log('OK: /blackhole-recall parsing, execution, OM memory lookup, and registry seam')
 
 const definition = createRecallTool(() => session)
 const value = await definition.execute({ query: '#3:file' }, {})

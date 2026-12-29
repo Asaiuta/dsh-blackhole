@@ -3,14 +3,10 @@
  *
  * The command registry is structural on purpose: dsh-commands is not a hard
  * dependency of this backend, but full DSH profiles can provide it at runtime.
- * OM memory-id handling is deliberately exposed as a TODO response here.
+ * Memory IDs and OM commands share the same source-addressed recall core.
  */
 
-import {
-  isOmMemoryId,
-  OM_RECALL_TODO,
-  recallSession,
-} from './recall.ts'
+import { recallSession } from './recall.ts'
 import type { RecallQuery, RecallSession } from './recall.ts'
 
 export interface RecallCommandInvocation {
@@ -92,7 +88,6 @@ export function createRecallCommand(): RecallCommandDefinition {
         return { kind: 'error', text: '当前没有可用于回读的会话。' }
       }
       const params = parseRecallCommandInput(invocation.rawInput)
-      if (isOmMemoryId(params.query)) return { kind: 'success', text: OM_RECALL_TODO }
       return { kind: 'success', text: recallSession(session, params).text }
     },
   }

@@ -20,21 +20,39 @@
 import { build } from 'esbuild'
 import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { createRequire } from 'node:module'
 
 mkdirSync('lib', { recursive: true })
 
-const dshExternal = ['@deepseek-ai/*']
+const require = createRequire(import.meta.url)
+const officialSummaryLeaves = new Set(['answered-route', 'config', 'summarizer'].map(
+  name => `@deepseek-ai/dsh-compaction-basic/src/${name}.ts`,
+))
 
 await build({
-  entryPoints: ['src/index.ts', 'src/commands-plugin.ts', 'src/tools-plugin.ts', 'src/http-plugin.ts'],
+  entryPoints: ['src/index.ts', 'src/native-summary.ts', 'src/om-runtime.ts', 'src/commands-plugin.ts', 'src/tools-plugin.ts', 'src/http-plugin.ts'],
   outdir: 'lib',
   bundle: true,
   format: 'esm',
   platform: 'node',
   target: ['node22'],
   sourcemap: true,
-  external: dshExternal,
+  // Node does not strip TypeScript inside node_modules. Bundle only the official
+  // exported summary leaves; keep shared host services external and singleton.
+  plugins: [{
+    name: 'official-summary-leaves',
+    setup(builder) {
+      builder.onResolve({ filter: /^\.\/(native-summary|om-runtime)\.js$/ }, ({ path }) => ({ path, external: true }))
+      builder.onResolve({ filter: /^@deepseek-ai\// }, ({ path, importer }) => {
+        if (officialSummaryLeaves.has(path)) return { path: require.resolve(path) }
+        if (path === '@deepseek-ai/dsh-util-values') {
+          return { path: require.resolve(path, { paths: [dirname(importer)] }) }
+        }
+        return { path, external: true }
+      })
+    },
+  }],
   logLevel: 'info',
 })
 
@@ -102,10 +120,11 @@ for (const marker of [
 // constant, so a typo in `loading`/`write` would silently 404 one control while
 // the page still mounts. Check each leaf where it is spelled — either as a bare
 // argument (`call('state')`) or as a template suffix (`${ROUTE_PREFIX}/preview`).
-for (const leaf of ['state', 'mode', 'preview']) {
+for (const leaf of ['state', 'mode', 'preview', 'settings', 'memory', 'models', 'memory/sessions', 'memory/view', 'memory/run']) {
   const spelled = clientBundle.includes(`"${leaf}"`)
     || clientBundle.includes(`'${leaf}'`)
     || clientBundle.includes(`/${leaf}`)
+    || clientBundle.includes(`${leaf}?`)
   if (!spelled) {
     throw new Error(`lib/client.js never calls the ${JSON.stringify(leaf)} route — check call sites in src/client/index.tsx`)
   }

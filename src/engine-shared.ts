@@ -1,5 +1,5 @@
 /** Structural types for the sole upstream summarizer hook. */
-import type { ContentBlock, Message, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, RequestMessage, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
 
 export interface SummarizationInput {
   /** The conversation's own system prompt; absent for a system-less request. */
@@ -7,7 +7,9 @@ export interface SummarizationInput {
   /** The conversation's tool schemas; absent when the request carried none. */
   readonly tools?: readonly ToolSchema[]
   /** The shadowed region, in surface order, that precedes the compaction instruction. */
-  readonly messages: readonly Message[]
+  readonly messages: readonly RequestMessage[]
+  /** Estimated tokens of `tools` and `messages` in one request (official 0.4 summary budget input). */
+  readonly inputTokens: number
 }
 
 /** Safe summary content plus the exact auxiliary call envelope recorded with it. */

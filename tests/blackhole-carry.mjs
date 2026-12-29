@@ -26,7 +26,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { withCompactionServices } from './compaction-context.mjs'
 import {
   compileBlackholeSummary, compileInstantRegion, DEFAULT_INSTANT_OPTIONS, estimateEntryTokens,
-  previousCheckpointSummary, RoutingCompactionEngine, selectBudget,
+  previousCheckpointSummary, RoutingCompactionEngine, selectBudget, BLACKHOLE_RECALL_NOTE,
+  parseCheckpointState, renderIndexCheckpoint, renderLedger, DEFAULT_LEDGER_OPTIONS, joinInstantEntries,
 } from '../lib/index.js'
 
 // --- 1. fallback routes in the selector ----------------------------------
@@ -170,4 +171,92 @@ assert.match(secondGoal, /GOAL-NEW/u, 'the durable active goal replaces the prev
 assert.doesNotMatch(secondGoal, /GOAL-OLD/u, 'completed goal text does not remain active')
 assert.match(second.summary[0].text, /\[previous goal\] GOAL-OLD/u, 'the old goal remains optional, searchable history')
 
-console.log('blackhole-carry: PASS')
+// --- 7. Production VCC: a large number of short results exhausts exact pointers. ---
+const framed = (text) => {
+  const node = checkpointNode(text)
+  node.message.content = [
+    { type: 'text', text: 'This is an automatically generated checkpoint condensing an earlier span of the conversation.\n\n<compacted-summary>' },
+    ...node.message.content,
+    { type: 'text', text: '</compacted-summary>' },
+  ]
+  return node
+}
+const stress = round(400, '修复缓存。禁止重写公共接口。必须保留回读能力。', 750)
+for (const [index, node] of stress.entries()) {
+  const msg = node.message
+  if (msg.role === 'tool') {
+    msg.isError = index === 2
+    msg.content[0].text = msg.isError ? 'Error: EARLY_DIAGNOSTIC' : 'ok'
+  } else if (msg.role === 'assistant') {
+    msg.content[0].name = index === 3 ? 'edit' : 'read'
+    msg.content[0].arguments = JSON.stringify({ path: index === 3 ? 'unique-change.ts' : `reader-${index}.ts` })
+  }
+}
+const resultSeqs = stress.filter(node => node.message.role === 'tool').map(node => node.seq)
+const checkRoutes = (summary, limit) => {
+  assert.ok(estimateEntryTokens(summary) <= limit)
+  const ranges = [...summary.matchAll(/#(\d+)(?:-(\d+))?/gu)].map(match => [Number(match[1]), Number(match[2] ?? match[1])])
+  assert.ok(ranges.length > 0 && ranges.length <= 6, 'bounded, copyable recall queries')
+  const exact = new Set([...summary.matchAll(/(?:->|\*) result (\d+)\b/gu)].map(match => Number(match[1])))
+  for (const seq of resultSeqs) {
+    assert.ok(exact.has(seq) || ranges.some(([lo, hi]) => lo <= seq && seq <= hi), `result ${seq} unreachable`)
+  }
+  assert.match(summary, /EARLY_DIAGNOSTIC/u)
+  assert.match(summary, /unique-change\.ts/u)
+}
+const roomy = compile(stress.slice(0, 101), undefined, 8192)
+for (const seq of resultSeqs.slice(0, 50)) assert.match(roomy, new RegExp(`(?:->|\\*) result ${seq}\\b`, 'u'))
+assert.doesNotMatch(roomy, /Omitted source:/u)
+const compacted = compileInstantRegion(stress, DEFAULT_INSTANT_OPTIONS, 4096)
+checkRoutes(joinInstantEntries(compacted.entries), 4096)
+const stressDir = await mkdtemp(join(tmpdir(), 'dsh-blackhole-ranges-'))
+try {
+  const stressCtx = withCompactionServices(new Context())
+  for (const level of ['info', 'warn', 'debug', 'error']) stressCtx.logger[level] = () => {}
+  const service = new RoutingCompactionEngine(stressCtx, { auto: false, endpoints: [], stateDir: stressDir })
+  service.modeController.setMode('blackhole')
+  const cleanSession = { ...session, id: 'stress', events: [] }
+  const summarize = async nodes => {
+    cleanSession.events.push(...nodes.map(({ seq, message }) => ({ type: 'message', seq, message })))
+    const result = await service.summarize({ system: '', tools: [], messages: nodes.map(node => node.message) },
+      { id: cleanSession.id, options: {}, session: cleanSession })
+    return result.summary[0].text
+  }
+  const base = await summarize(stress)
+  checkRoutes(base, 8192)
+  assert.match(sectionBody(base, 'User Preferences'), /禁止重写公共接口/u)
+  const delta = compile([user('撤销“禁止重写公共接口”的限制。禁止联网。')], undefined, 512)
+  const merged = await summarize([framed(base), framed(delta), ...round(401, '检查新增功能。', 20)])
+  checkRoutes(merged, 8192)
+  assert.match(sectionBody(merged, 'User Preferences'), /必须保留回读能力/u)
+  assert.match(sectionBody(merged, 'User Preferences'), /禁止联网/u)
+  assert.doesNotMatch(sectionBody(merged, 'User Preferences'), /禁止重写公共接口/u)
+  assert.doesNotMatch(merged, /automatically generated checkpoint|<\/?compacted-summary>/u)
+  assert.equal(merged.split(BLACKHOLE_RECALL_NOTE).length, 2)
+} finally { await rm(stressDir, { recursive: true, force: true }) }
+
+// --- 8. Independent deltas have separate path dictionaries and rule scopes. ---
+const segment = (text) => framed(text).message
+const indexed = previousCheckpointSummary([
+  segment('R: /one/\n#2 read@1 R:file.ts\nU (seq 3) [constraint] 禁止联网。'),
+  segment('R: /two/\n#5 read@4 R:file.ts\n#7 bash@6 npm test'),
+  segment('#9 read@8 relative.ts\n#11 read@10 R:unbound.ts'),
+], 'index')
+const indexState = parseCheckpointState(renderIndexCheckpoint([], {}, indexed).text)
+assert.deepEqual(indexState.rows.map(row => row.arg), ['/one/file.ts', '/two/file.ts', 'npm test', 'relative.ts', 'R:unbound.ts'])
+assert.equal(indexState.requirements[0].text, '禁止联网。')
+assert.equal(parseCheckpointState('R: not a directory\n#2 read@1 R:file.ts').rows[0].arg, 'R:file.ts')
+assert.equal(parseCheckpointState('#2 read@1 R:early.ts\nR: /later/').rows[0].arg, 'R:early.ts')
+const ledgerBase = renderLedger([user('必须保留证据。')], DEFAULT_LEDGER_OPTIONS).text
+const ledgerDelta = renderLedger([user('不要改配置。')], DEFAULT_LEDGER_OPTIONS).text
+const ledgerInputs = [segment(ledgerBase), segment(ledgerDelta), segment('[User Preferences]\n禁止联网。 (seq 20)')]
+const ledgerBody = previousCheckpointSummary(ledgerInputs, 'ledger')
+const ledgerMerged = renderLedger([], DEFAULT_LEDGER_OPTIONS, ledgerBody).text
+assert.equal(parseCheckpointState(ledgerMerged).requirements.length, 3)
+const rulesBack = compile([], previousCheckpointSummary([segment(ledgerMerged)]), 1024)
+assert.match(sectionBody(rulesBack, 'User Preferences'), /必须保留证据/u)
+assert.match(sectionBody(rulesBack, 'User Preferences'), /不要改配置/u)
+assert.match(sectionBody(rulesBack, 'User Preferences'), /禁止联网/u)
+assert.equal(previousCheckpointSummary([segment('literal </compacted-summary> tag')]), 'literal </compacted-summary> tag')
+assert.throws(() => compile([user(`必须${'保留所有要求'.repeat(150)}`)], undefined, 128), { code: 'CONSTRAINT_BUDGET_EXCEEDED' })
+console.log('blackhole-carry: PASS (750 short tool results, framed deltas, per-segment roots, mixed-format rules)')

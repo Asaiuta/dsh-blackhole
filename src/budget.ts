@@ -8,6 +8,8 @@ export interface BudgetCandidate {
   readonly text: string
   readonly cost: number
   readonly priority: number
+  /** Higher tiers select before ordinary gain per token, newest first within a tier. */
+  readonly tier?: number
   readonly gain?: number
   readonly mandatory: boolean
   readonly dependsOn: readonly string[]
@@ -145,6 +147,9 @@ function selectOnce(
 
   const optional = candidates.filter((candidate) => !candidate.mandatory)
     .sort((a, b) => {
+      const tier = (b.tier ?? 0) - (a.tier ?? 0)
+      if (tier !== 0) return tier
+      if (a.tier && a.priority !== b.priority) return b.priority - a.priority
       const gainA = Math.max(0, a.gain ?? a.priority)
       const gainB = Math.max(0, b.gain ?? b.priority)
       const costA = Math.max(1, a.cost)

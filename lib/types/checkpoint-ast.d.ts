@@ -1,6 +1,6 @@
 /** Parse, merge, and budget structured blackhole checkpoints without Markdown concatenation. */
 import type { BudgetCandidateKind } from './budget.ts';
-export declare const SUMMARY_SECTION_TITLES: readonly ["Session Goal", "Files And Changes", "Commits", "Outstanding Context", "User Preferences"];
+export declare const SUMMARY_SECTION_TITLES: readonly ["Session Goal", "Files And Changes", "Commits", "Outstanding Context", "User Preferences", "Revocations"];
 export type SummarySectionName = typeof SUMMARY_SECTION_TITLES[number];
 export interface SummaryItem {
     readonly id: string;
@@ -21,6 +21,8 @@ export interface SummaryAst {
     /** Source ranges an earlier checkpoint already reported as omitted. */
     readonly omitted?: readonly SeqRange[];
 }
+/** A footer is a delimited paragraph, not a sentinel ending the entire stream. */
+export declare const stripFooter: (text: string) => string;
 /** Parse old and current checkpoint text into known sections plus searchable history. */
 export declare function parseSummaryAst(text: string): SummaryAst;
 export declare function summaryHistoryFromEntries(entries: readonly {
